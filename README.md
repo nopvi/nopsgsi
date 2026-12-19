@@ -53,6 +53,20 @@ VNDK APEX packages are tracked only when valid local files are available. To sea
 python3 scripts/fetch_vndk_apex.py --configure-lfs
 ```
 
+## Credits
+
+- [Dai-doz/ProjectDozG-Tools](https://github.com/Dai-doz/ProjectDozG-Tools) — VNDK APEX files for v29–v34.
+- [ponces/treble_aosp](https://github.com/ponces/treble_aosp) and Google AOSP GSI images — VNDK source images.
+- Android Open Source Project (AOSP) — `lpunpack`, `simg2img`, and `img2simg`.
+- `pacextractor` — Unisoc `.pac` firmware extraction.
+- `payload-dumper-go` — A/B OTA `payload.bin` extraction.
+- `erofs-utils` — `mkfs.erofs` and `fsck.erofs`.
+- `e2fsprogs` — `mkfs.ext4` and `debugfs`.
+- `brotli`, `lz4`, `xz`, `zstd`, `p7zip`, `tar`, `unzip`, `zip`, and `openssl` — archive and compression support.
+- `aria2`, `curl`, and `gdown` — downloads.
+- Git LFS — large APEX file storage.
+- Author and maintainer: `nopvi` (`anothernop`).
+
 ## Firmware link test
 
 [Motorola LAMY RETUS Android 16 firmware](https://mirrors.lolinet.com/firmware/lenomola/2026/lamy/official/RETUS/XT2619-1_LAMY_RETUS_16_W2WDS36.68-32-4-1-7_subsidy-DEFAULT_regulatory-DEFAULT_cid50_CFC.xml.zip)
