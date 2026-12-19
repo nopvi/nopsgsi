@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "android": {
+    "9":  {"sdk": 28, "vndk_apex": null},
+    "10": {"sdk": 29, "vndk_apex": 29},
+    "11": {"sdk": 30, "vndk_apex": 30},
+    "12": {"sdk": 31, "vndk_apex": 31},
+    "12L": {"sdk": 32, "vndk_apex": 32},
+    "13": {"sdk": 33, "vndk_apex": 33},
+    "14": {"sdk": 34, "vndk_apex": 34},
+    "15": {"sdk": 35, "vndk_apex": 35},
+    "16": {"sdk": 36, "vndk_apex": 36},
+    "17": {"sdk": 37, "vndk_apex": 37}
+  },
+  "supported_apex_versions": [29, 30, 31, 32, 33, 34, 35, 36, 37]
+}

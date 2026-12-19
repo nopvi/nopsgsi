@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "architecture": "arm64",
+  "source_policy": "Use redistributable APEX files obtained from an authorized Android image or build. No third-party porting repository is used as a source.",
+  "apexes": [
+    {
+      "version": 29,
+      "filename": "com.android.vndk.v29.apex",
+      "sha256": null,
+      "size_bytes": null,
+      "size_mb": null,
+      "available": false
+    },
+    {
+      "version": 30,
+      "filename": "com.android.vndk.v30.apex",
+      "sha256": null,
+      "size_bytes": null,
+      "size_mb": null,
+      "available": false
+    },
+    {
+      "version": 31,
+      "filename": "com.android.vndk.v31.apex",
+      "sha256": null,
+      "size_bytes": null,
+      "size_mb": null,
+      "available": false
+    },
+    {
+      "version": 32,
+      "filename": "com.android.vndk.v32.apex",
+      "sha256": null,
+      "size_bytes": null,
+      "size_mb": null,
+      "available": false
+    },
+    {
+      "version": 33,
+      "filename": "com.android.vndk.v33.apex",
+      "sha256": null,
+      "size_bytes": null,
+      "size_mb": null,
+      "available": false
+    },
+    {
+      "version": 34,
+      "filename": "com.android.vndk.v34.apex",
+      "sha256": null,
+      "size_bytes": null,
+      "size_mb": null,
+      "available": false
+    },
+    {
+      "version": 35,
+      "filename": "com.android.vndk.v35.apex",
+      "sha256": null,
+      "size_bytes": null,
+      "size_mb": null,
+      "available": false
+    },
+    {
+      "version": 36,
+      "filename": "com.android.vndk.v36.apex",
+      "sha256": null,
+      "size_bytes": null,
+      "size_mb": null,
+      "available": false
+    },
+    {
+      "version": 37,
+      "filename": "com.android.vndk.v37.apex",
+      "sha256": null,
+      "size_bytes": null,
+      "size_mb": null,
+      "available": false
+    }
+  ]
+}

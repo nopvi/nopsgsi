@@ -1,0 +1,16 @@
+{
+  "light": [
+    "MotoAppManager", "MotoCare", "MotoHelp", "MotoFeedback", "MotoFaceUnlock",
+    "CarrierConfigOverlay", "CarrierServices", "DemoMode", "RetailDemo",
+    "DeviceDiagnostics", "FeedbackAgent", "UsageStats", "TelemetryService",
+    "FacebookAppManager", "FacebookInstaller", "FacebookServices",
+    "re:^(?:system|product|system_ext)/(?:app|priv-app)/(?:com\\.facebook\\.|com\\.oem\\.(?:analytics|feedback|telemetry))"
+  ],
+  "aggressive": [
+    "MotoDisplay", "MotoActions", "MotoVoice", "MotoCamera2", "MotoCareInt",
+    "OemStore", "AppMarket", "ThemeStore", "GameCenter", "VideoPlayer",
+    "DemoVideo", "CrossDeviceService", "QualcommSettings", "MtkLogger",
+    "UnisocLogTool", "SprdLogTool", "ExynosServiceMenu",
+    "re:^(?:system|product|system_ext)/(?:app|priv-app)/(?:com\\.carrier\\.|com\\.oem\\.(?:cloud|store|theme|demo))"
+  ]
+}

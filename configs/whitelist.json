@@ -1,0 +1,45 @@
+{
+  "protected_paths": [
+    "system/framework",
+    "system/app/SystemUI",
+    "system/priv-app/SystemUI",
+    "system/app/Settings",
+    "system/priv-app/Settings",
+    "system/app/TeleService",
+    "system/priv-app/TeleService",
+    "system/app/Telecom",
+    "system/priv-app/Telecom",
+    "system/app/NetworkStack",
+    "system/priv-app/NetworkStack",
+    "system/app/WebView",
+    "system/priv-app/WebView",
+    "system/app/KeyChain",
+    "system/priv-app/KeyChain",
+    "system/app/PackageInstaller",
+    "system/priv-app/PackageInstaller",
+    "system/app/PermissionController",
+    "system/priv-app/PermissionController"
+  ],
+  "protected_packages": [
+    "com.android.systemui",
+    "com.android.settings",
+    "com.android.phone",
+    "com.android.server.telecom",
+    "com.android.networkstack",
+    "com.android.webview",
+    "com.android.keychain",
+    "com.android.packageinstaller",
+    "com.google.android.permissioncontroller",
+    "com.android.bluetooth",
+    "com.android.nfc",
+    "com.android.ims",
+    "com.android.imsservice",
+    "com.android.launcher",
+    "com.android.setupwizard"
+  ],
+  "protected_fragments": [
+    "SystemUI", "Settings", "TeleService", "Telecom", "Phone", "NetworkStack",
+    "WebView", "KeyChain", "PackageInstaller", "PermissionController", "IMS",
+    "RIL", "Bluetooth", "NFC", "Launcher", "SetupWizard", "framework"
+  ]
+}
