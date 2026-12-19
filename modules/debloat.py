@@ -1,101 +1,116 @@
+"""Remove selected OEM packages while keeping boot files protected."""
+
 from __future__ import annotations
 
+import fnmatch
 import json
-import logging
-import re
+import os
 import shutil
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from .common import NopsgsiError
 
-LOG = logging.getLogger("nopsgsi.debloat")
-CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
-PROTECTED = {
-    "framework", "systemui", "settings", "teleservice", "telecom", "phone",
-    "networkstack", "webview", "keychain", "packageinstaller",
-    "permissioncontroller", "launcher", "setupwizard", "ims", "imsservice",
-    "bluetooth", "bluetoothmidi", "nfc", "nfcservice", "rild", "radio",
-}
-PROTECTED_FRAGMENTS = (
-    "systemui", "teleservice", "telecom", "networkstack", "webview", "keychain",
-    "packageinstaller", "permissioncontroller", "launcher", "setupwizard", "ims",
-    "ril", "bluetooth", "nfc", "framework", "settings", "phone",
-)
+class DebloatError(RuntimeError):
+    pass
 
 
-def _protected(path: Path, root: Path, config: dict) -> bool:
-    relative = path.relative_to(root).as_posix().lower()
-    parts = [part.lower() for part in Path(relative).parts]
-    if any(part in PROTECTED for part in parts):
-        return True
-    package = path.name.lower()
-    if any(token in package for token in PROTECTED_FRAGMENTS):
-        return True
-    configured = [item.lower() for item in config.get("protected_paths", [])]
-    configured.extend(item.lower() for item in config.get("whitelist", {}).get("protected_paths", []))
-    if any(relative == item or relative.startswith(item.rstrip("/") + "/") for item in configured):
-        return True
-    configured_packages = [item.lower() for item in config.get("protected_packages", [])]
-    configured_packages.extend(item.lower() for item in config.get("whitelist", {}).get("protected_packages", []))
-    fragments = ["systemui", "teleservice", "telecom", "networkstack", "webview",
-                 "keychain", "packageinstaller", "permissioncontroller", "launcher",
-                 "setupwizard", "ims", "ril", "bluetooth", "nfc", "framework",
-                 "settings", "phone"]
-    fragments.extend(item.lower() for item in config.get("whitelist", {}).get("protected_fragments", []))
-    if any(item in package for item in fragments):
-        return True
-    return any(package == item or package.startswith(item + "-") for item in configured_packages)
+@dataclass
+class DebloatResult:
+    root: Path
+    mode: str
+    removed: list[Path] = field(default_factory=list)
+    skipped_protected: list[Path] = field(default_factory=list)
 
 
-def _matches(path: Path, root: Path, rules: list[str]) -> bool:
-    value = path.relative_to(root).as_posix().lower()
-    name = path.name.lower()
-    for rule in rules:
-        rule = rule.lower()
-        if rule.startswith("re:"):
-            if re.search(rule[3:], value):
-                return True
-        elif value == rule or name == rule:
+def _load_json(path: Path, fallback):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return fallback
+
+
+def _relative(path: Path, root: Path) -> str:
+    return "/" + path.relative_to(root).as_posix().lstrip("/")
+
+
+def _protected(path: Path, root: Path, protected: list[str]) -> bool:
+    value = _relative(path, root)
+    for pattern in protected:
+        pattern = "/" + pattern.strip("/")
+        if fnmatch.fnmatch(value, pattern) or value.startswith(pattern.rstrip("/") + "/"):
+            return True
+        if pattern.startswith(value.rstrip("/") + "/"):
             return True
     return False
 
 
-def debloat_system(root: Path, level: str = "light",
-                   config_path: Path | None = None) -> list[str]:
-    if level not in {"none", "light", "aggressive"}:
-        raise NopsgsiError(f"Unknown debloat level: {level}")
-    if level == "none":
-        return []
-    config_path = config_path or CONFIG_DIR / "blacklist.json"
-    config = json.loads(config_path.read_text())
-    whitelist_path = CONFIG_DIR / "whitelist.json"
-    config["whitelist"] = json.loads(whitelist_path.read_text()) if whitelist_path.exists() else {}
-    rules = list(config.get("light", []))
-    if level == "aggressive":
-        rules.extend(config.get("aggressive", []))
-    removed = []
-    candidates = sorted(root.rglob("*"), key=lambda item: len(item.parts), reverse=True)
+def _matches(path: Path, root: Path, patterns: list[str]) -> bool:
+    value = _relative(path, root)
+    return any(fnmatch.fnmatch(value, "/" + pattern.strip("/")) for pattern in patterns)
+
+
+def _remove(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink(missing_ok=True)
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def debloat_tree(
+    root: str | os.PathLike[str],
+    mode: str = "none",
+    whitelist_path: str | os.PathLike[str] | None = None,
+    blacklist_path: str | os.PathLike[str] | None = None,
+) -> DebloatResult:
+    system_root = Path(root).expanduser().resolve()
+    if not system_root.is_dir():
+        raise DebloatError(f"system directory does not exist: {system_root}")
+    mode = mode.lower()
+    if mode not in {"none", "light", "aggressive"}:
+        raise DebloatError(f"invalid debloat mode: {mode}")
+    result = DebloatResult(system_root, mode)
+    if mode == "none":
+        return result
+    project_root = Path(__file__).resolve().parents[1]
+    whitelist_file = Path(whitelist_path) if whitelist_path else project_root / "configs" / "whitelist.json"
+    blacklist_file = Path(blacklist_path) if blacklist_path else project_root / "configs" / "blacklist.json"
+    whitelist_data = _load_json(whitelist_file, {})
+    blacklist_data = _load_json(blacklist_file, {})
+    protected = list(whitelist_data.get("protected_paths", [])) + list(whitelist_data.get("protected_prefixes", []))
+    patterns = list(blacklist_data.get(mode, []))
+    candidates = sorted(system_root.rglob("*"), key=lambda item: len(item.parts), reverse=True)
+    handled: set[Path] = set()
     for path in candidates:
-        if not path.exists() and not path.is_symlink():
+        if path in handled or not _matches(path, system_root, patterns):
             continue
-        if not (path.is_dir() or path.is_symlink()):
+        if _protected(path, system_root, protected):
+            result.skipped_protected.append(path)
             continue
-        if not _matches(path, root, rules) or _protected(path, root, config):
+        if any(parent in handled for parent in path.parents):
             continue
-        # Protect parents of any protected path. Only application and known payload roots are candidates.
-        relative_parts = path.relative_to(root).parts
-        if len(relative_parts) < 2 or relative_parts[-2].lower() not in {
-            "app", "priv-app", "overlay", "media", "etc", "framework",
-        }:
-            continue
-        relative = path.relative_to(root).as_posix().lower()
-        if relative == "framework" or relative.startswith("framework/") or \
-                relative == "system/framework" or relative.startswith("system/framework/"):
-            continue
-        if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path)
-        else:
-            path.unlink(missing_ok=True)
-        removed.append(path.relative_to(root).as_posix())
-        LOG.info("Removed %s", removed[-1])
-    return removed
+        _remove(path)
+        handled.add(path)
+        result.removed.append(path)
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Debloat an extracted system tree")
+    parser.add_argument("root")
+    parser.add_argument("--debloat", choices=("none", "light", "aggressive"), default="none")
+    parser.add_argument("--whitelist")
+    parser.add_argument("--blacklist")
+    args = parser.parse_args(argv)
+    try:
+        result = debloat_tree(args.root, args.debloat, args.whitelist, args.blacklist)
+    except DebloatError as exc:
+        parser.error(str(exc))
+    print(f"removed: {len(result.removed)}")
+    print(f"protected: {len(result.skipped_protected)}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
