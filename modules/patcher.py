@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -25,6 +27,7 @@ class PatchResult:
 VNDK_VERSIONS = tuple(range(29, 38))
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LOCAL_VNDK_DIR = REPO_ROOT / "apex" / "vndk"
+LOCAL_VNDK_MANIFEST = LOCAL_VNDK_DIR / "manifest.json"
 DEVICE_INIT_WORDS = (
     "qcom",
     "msm",
@@ -90,13 +93,72 @@ def _set_selinux_context(path: Path) -> None:
         pass
 
 
-def _copy_apexes(root: Path, apex_root: Path, versions: list[int]) -> list[Path]:
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _valid_apex(path: Path, record: dict[str, object]) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size == 0:
+            return False
+        if int(record.get("size", -1)) != path.stat().st_size:
+            return False
+        if str(record.get("sha256", "")).lower() != _sha256(path):
+            return False
+        if not zipfile.is_zipfile(path):
+            return False
+        with zipfile.ZipFile(path) as archive:
+            names = set(archive.namelist())
+        return "apex_manifest.pb" in names or "apex_payload.img" in names
+    except (OSError, TypeError, ValueError, zipfile.BadZipFile):
+        return False
+
+
+def _local_vndk_sources() -> dict[int, Path]:
+    try:
+        manifest = json.loads(LOCAL_VNDK_MANIFEST.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise PatchError(f"could not read local VNDK manifest: {LOCAL_VNDK_MANIFEST}") from exc
+    sources: dict[int, Path] = {}
+    for record in manifest.get("files", []):
+        filename = record.get("filename")
+        if not isinstance(filename, str):
+            continue
+        match = re.fullmatch(r"com\.android\.vndk\.v(2[9]|3[0-7])\.apex", filename)
+        if not match:
+            continue
+        version = int(match.group(1))
+        path = LOCAL_VNDK_DIR / filename
+        if _valid_apex(path, record):
+            sources[version] = path
+    return sources
+
+
+def available_local_vndk() -> list[int]:
+    return sorted(_local_vndk_sources())
+
+
+def inject_vndk_apex(root: Path, target_vndk: str | list[int] | None = "all") -> list[Path]:
+    versions = _target_versions(target_vndk)
+    sources = _local_vndk_sources()
+    all_requested = target_vndk is None or (
+        isinstance(target_vndk, str) and target_vndk.strip().lower() == "all"
+    )
+    if not all_requested:
+        missing = [version for version in versions if version not in sources]
+        if missing:
+            raise PatchError("missing local VNDK APEX: " + ", ".join(f"v{item}" for item in missing))
+    selected = versions if not all_requested else sorted(sources)
     destination = _system_dir(root) / "apex"
     destination.mkdir(parents=True, exist_ok=True)
     copied: list[Path] = []
-    for version in versions:
-        source = apex_root / f"com.android.vndk.v{version}.apex"
-        if not source.is_file() or not zipfile.is_zipfile(source):
+    for version in selected:
+        source = sources.get(version)
+        if source is None:
             continue
         target = destination / source.name
         shutil.copyfile(source, target)
@@ -346,7 +408,7 @@ def apply_patches(
     apex_path = LOCAL_VNDK_DIR
     if apex_root is not None and Path(apex_root).expanduser().resolve() != apex_path:
         raise PatchError(f"VNDK APEX files must come from {apex_path}")
-    copied = _copy_apexes(system_root, apex_path, versions)
+    copied = inject_vndk_apex(system_root, target_vndk)
     changed = _write_compat_files(system_root, versions, apex_path)
     changed.extend(_clean_sepolicy(system_root))
     changed.extend(_patch_vintf(system_root))
