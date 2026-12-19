@@ -1,16 +1,30 @@
 {
   "light": [
-    "MotoAppManager", "MotoCare", "MotoHelp", "MotoFeedback", "MotoFaceUnlock",
-    "CarrierConfigOverlay", "CarrierServices", "DemoMode", "RetailDemo",
-    "DeviceDiagnostics", "FeedbackAgent", "UsageStats", "TelemetryService",
-    "FacebookAppManager", "FacebookInstaller", "FacebookServices",
-    "re:^(?:system|product|system_ext)/(?:app|priv-app)/(?:com\\.facebook\\.|com\\.oem\\.(?:analytics|feedback|telemetry))"
+    "/system/app/Browser2",
+    "/system/app/Email",
+    "/system/app/Exchange2",
+    "/system/app/HTMLViewer",
+    "/system/app/QuickOffice",
+    "/system/app/WallpaperBackup",
+    "/product/app/Chrome",
+    "/product/app/DigitalWellbeing",
+    "/product/app/GoogleFeedback",
+    "/product/app/YouTube"
   ],
   "aggressive": [
-    "MotoDisplay", "MotoActions", "MotoVoice", "MotoCamera2", "MotoCareInt",
-    "OemStore", "AppMarket", "ThemeStore", "GameCenter", "VideoPlayer",
-    "DemoVideo", "CrossDeviceService", "QualcommSettings", "MtkLogger",
-    "UnisocLogTool", "SprdLogTool", "ExynosServiceMenu",
-    "re:^(?:system|product|system_ext)/(?:app|priv-app)/(?:com\\.carrier\\.|com\\.oem\\.(?:cloud|store|theme|demo))"
+    "/system/app/*Browser*",
+    "/system/app/*Email*",
+    "/system/app/*Exchange*",
+    "/system/app/*Facebook*",
+    "/system/app/*Music*",
+    "/system/app/*Weather*",
+    "/system/priv-app/*Browser*",
+    "/system/priv-app/*Facebook*",
+    "/product/app/*Chrome*",
+    "/product/app/*DigitalWellbeing*",
+    "/product/app/*Feedback*",
+    "/product/app/*YouTube*",
+    "/product/priv-app/*Assistant*",
+    "/product/priv-app/*Carrier*"
   ]
 }
