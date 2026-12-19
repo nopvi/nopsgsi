@@ -1,0 +1,8 @@
+#!/usr/bin/env python3
+
+import sys
+
+from sparse_helper import main
+
+
+raise SystemExit(main("sparse", sys.argv[1:]))
