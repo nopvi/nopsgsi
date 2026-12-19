@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Small aria2c-compatible HTTP fallback for one URL."""
+
+from __future__ import annotations
+
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+
+def main(argv: list[str]) -> int:
+    directory = Path.cwd()
+    filename = None
+    urls = []
+    index = 0
+    while index < len(argv):
+        value = argv[index]
+        if value in {"-d", "--dir"} and index + 1 < len(argv):
+            directory = Path(argv[index + 1])
+            index += 2
+            continue
+        if value in {"-o", "--out"} and index + 1 < len(argv):
+            filename = argv[index + 1]
+            index += 2
+            continue
+        if value.startswith("http://") or value.startswith("https://"):
+            urls.append(value)
+        index += 1
+    if not urls:
+        print("aria2c fallback needs an HTTP(S) URL", file=sys.stderr)
+        return 2
+    url = urls[-1]
+    if not filename:
+        filename = Path(urllib.parse.urlparse(url).path).name or "download.bin"
+    destination = directory / filename
+    directory.mkdir(parents=True, exist_ok=True)
+    existing = destination.stat().st_size if destination.exists() else 0
+    headers = {"User-Agent": "nopsgsi/1"}
+    if existing:
+        headers["Range"] = f"bytes={existing}-"
+    try:
+        response = urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 416 and destination.exists():
+            return 0
+        print(f"download failed: HTTP {exc.code}", file=sys.stderr)
+        return 1
+    except (urllib.error.URLError, OSError) as exc:
+        print(f"download failed: {exc}", file=sys.stderr)
+        return 1
+    resumed = existing and response.status == 206
+    if not resumed:
+        existing = 0
+    with destination.open("ab" if resumed else "wb") as output:
+        while True:
+            chunk = response.read(1024 * 1024)
+            if not chunk:
+                break
+            output.write(chunk)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
