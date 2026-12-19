@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import bz2
 import binascii
+import hashlib
 import io
 import lzma
 import os
@@ -18,6 +19,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from tools.bin_helper import get_tool
+from tools.sparse_helper import merge_sparse_chunks
+from modules.delta import DeltaError, apply_bsdiff
 
 
 class ExtractionError(RuntimeError):
@@ -28,6 +31,7 @@ class ExtractionError(RuntimeError):
 class ExtractionResult:
     root: Path
     partitions: dict[str, Path] = field(default_factory=dict)
+    raw_images: dict[str, Path] = field(default_factory=dict)
     source: Path | None = None
 
 
@@ -206,6 +210,8 @@ def _extract_erofs(path: Path, destination: Path) -> None:
 def _extract_partition(path: Path, partitions_dir: Path, scratch: Path) -> Path:
     name = _partition_name(path)
     destination = partitions_dir / name
+    if destination.exists():
+        shutil.rmtree(destination)
     image = _raw_image(path, scratch)
     if _is_ext4(image):
         _extract_ext4(image, destination)
@@ -363,22 +369,36 @@ def _parse_info(data: bytes) -> tuple[int, list[tuple[int, int]]]:
     return (int(sizes[0]) if sizes else 0), extents
 
 
+def _decompress_replace(data: bytes) -> bytes:
+    if data.startswith(b"BZh"):
+        return bz2.decompress(data)
+    if data.startswith(b"\xfd7zXZ\x00"):
+        return lzma.decompress(data)
+    if data.startswith(b"\x28\xb5\x2f\xfd"):
+        tool_path = _require("zstd")
+        result = _run([tool_path, "-d", "-c"], input_data=data)
+        if result.returncode:
+            raise ExtractionError("zstd could not decompress a payload operation")
+        return result.stdout
+    return data
+
+
 def _decompress_operation(data: bytes, operation_type: int) -> bytes:
     if operation_type == 0:
-        return data
+        return _decompress_replace(data)
     if operation_type == 1:
         return bz2.decompress(data)
     if operation_type == 8:
         return lzma.decompress(data)
-    if operation_type in {9, 10}:
-        tool = "zstd" if operation_type == 9 else "brotli"
-        tool_path = _require(tool)
-        command = [tool_path, "-d", "-c"]
-        result = _run(command, input_data=data)
+    if operation_type == 14:
+        tool_path = _require("zstd")
+        result = _run([tool_path, "-d", "-c"], input_data=data)
         if result.returncode:
-            raise ExtractionError(f"{tool} could not decompress a payload operation")
+            raise ExtractionError("zstd could not decompress a payload operation")
         return result.stdout
-    raise ExtractionError(f"payload operation type {operation_type} needs the original partition")
+    if operation_type in {3, 5, 9, 10}:
+        raise ExtractionError(f"payload operation type {operation_type} needs source data")
+    raise ExtractionError(f"unsupported payload operation type {operation_type}")
 
 
 def _write_extents(stream, extents: list[tuple[int, int]], data: bytes, block_size: int) -> None:
@@ -393,9 +413,64 @@ def _write_extents(stream, extents: list[tuple[int, int]], data: bytes, block_si
         position += length
 
 
-def _extract_payload(path: Path, partitions_dir: Path) -> list[Path]:
+def _extent_list(data: bytes, field: int) -> list[tuple[int, int]]:
+    return [_parse_extent(item) for item in _field_values(data, field, 2)]
+
+
+def _extent_size(extents: list[tuple[int, int]], block_size: int) -> int:
+    return sum(blocks for _, blocks in extents) * block_size
+
+
+def _read_extents(
+    source: Path,
+    extents: list[tuple[int, int]],
+    block_size: int,
+    limit: int | None = None,
+) -> bytes:
+    maximum = limit if limit is not None else source.stat().st_size
+    result = bytearray()
+    with source.open("rb") as stream:
+        for start, blocks in extents:
+            offset = start * block_size
+            length = blocks * block_size
+            if offset < 0 or offset + length > maximum:
+                raise ExtractionError(f"source extent exceeds the previous partition: {source}")
+            stream.seek(offset)
+            chunk = stream.read(length)
+            if len(chunk) != length:
+                raise ExtractionError(f"source extent is truncated: {source}")
+            result.extend(chunk)
+    return bytes(result)
+
+
+def _partition_info(data: bytes) -> tuple[int, bytes | None]:
+    sizes = _field_values(data, 1, 0)
+    hashes = _field_values(data, 2, 2)
+    return (int(sizes[0]) if sizes else 0, bytes(hashes[0]) if hashes else None)
+
+
+def _sha256_prefix(path: Path, size: int | None = None) -> bytes:
+    digest = hashlib.sha256()
+    remaining = size
+    with path.open("rb") as stream:
+        while remaining is None or remaining:
+            chunk_size = 1024 * 1024 if remaining is None else min(1024 * 1024, remaining)
+            chunk = stream.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+            if remaining is not None:
+                remaining -= len(chunk)
+    return digest.digest()
+
+
+def _extract_payload(
+    path: Path,
+    partitions_dir: Path,
+    source_images: dict[str, Path] | None = None,
+) -> list[Path]:
     payload_dumper = get_tool("payload-dumper-go")
-    if payload_dumper:
+    if payload_dumper and Path(payload_dumper).name != "payload_dumper.py":
         partitions_dir.mkdir(parents=True, exist_ok=True)
         before = set(partitions_dir.glob("*.img"))
         result = _run([payload_dumper, "-o", str(partitions_dir), str(path)])
@@ -420,39 +495,91 @@ def _extract_payload(path: Path, partitions_dir: Path) -> list[Path]:
             partitions.append(value)
     block_size = block_size_values[0] if block_size_values else 4096
     output: list[Path] = []
+    source_images = source_images or {}
     for partition in partitions:
         names = _field_values(partition, 1, 2)
         if not names:
             continue
         name = names[0].decode("utf-8", "replace")
-        info_values = _field_values(partition, 3, 2)
-        info = info_values[0] if info_values else b""
-        size, _ = _parse_info(info)
-        operations = _field_values(partition, 4, 2)
+        old_info_values = _field_values(partition, 6, 2)
+        new_info_values = _field_values(partition, 7, 2)
+        old_size, old_hash = _partition_info(old_info_values[0]) if old_info_values else (0, None)
+        size, new_hash = _partition_info(new_info_values[0]) if new_info_values else (0, None)
+        operations = _field_values(partition, 8, 2)
+        source = (
+            source_images.get(name)
+            or source_images.get(f"{name}.img")
+            or source_images.get(f"{name}_a")
+            or source_images.get(f"{name}_a.img")
+            or source_images.get(f"{name}_b")
+            or source_images.get(f"{name}_b.img")
+        )
+        if source is not None and old_size:
+            source = Path(source)
+            if not source.is_file():
+                raise ExtractionError(f"previous partition does not exist: {source}")
+            if old_hash:
+                digest = _sha256_prefix(source, old_size)
+                if digest != old_hash:
+                    raise ExtractionError(f"previous partition SHA-256 mismatch: {name}")
         parsed_operations = []
         max_end = 0
         for operation in operations:
             types = _field_values(operation, 1, 0)
             offsets = _field_values(operation, 2, 0)
             lengths = _field_values(operation, 3, 0)
-            destinations = [_parse_extent(item) for item in _field_values(operation, 5, 2)]
+            sources = _extent_list(operation, 4)
+            destinations = _extent_list(operation, 6)
             operation_type = int(types[0]) if types else 0
             data_start = int(offsets[0]) if offsets else 0
             data_length = int(lengths[0]) if lengths else 0
             for start, blocks in destinations:
                 max_end = max(max_end, (start + blocks) * block_size)
-            parsed_operations.append((operation_type, data_start, data_length, destinations))
+            parsed_operations.append((operation_type, data_start, data_length, sources, destinations, operation))
         size = max(size, max_end)
         destination = partitions_dir / f"{_safe_filename(name)}.img"
         destination.parent.mkdir(parents=True, exist_ok=True)
-        with destination.open("wb") as output_file:
-            output_file.truncate(size)
-            for operation_type, data_start, data_length, destinations in parsed_operations:
-                if operation_type in {6, 7}:
-                    continue
-                operation_data = payload[data_offset + data_start : data_offset + data_start + data_length]
-                unpacked = _decompress_operation(operation_data, operation_type)
-                _write_extents(output_file, destinations, unpacked, block_size)
+        temporary = destination.with_name(destination.name + ".partial")
+        try:
+            with temporary.open("wb") as output_file:
+                output_file.truncate(size)
+                for operation_type, data_start, data_length, sources, destinations, operation in parsed_operations:
+                    destination_size = _extent_size(destinations, block_size)
+                    operation_data = payload[data_offset + data_start : data_offset + data_start + data_length]
+                    data_hash = _field_values(operation, 8, 2)
+                    if data_hash and hashlib.sha256(operation_data).digest() != data_hash[0]:
+                        raise ExtractionError(f"payload operation SHA-256 mismatch: {name}")
+                    if operation_type in {6, 7}:
+                        continue
+                    if operation_type in {0, 1, 8, 14}:
+                        unpacked = _decompress_operation(operation_data, operation_type)
+                    elif operation_type in {2, 4}:
+                        if source is None:
+                            raise ExtractionError(f"payload operation needs the previous partition: {name}")
+                        unpacked = _read_extents(source, sources, block_size, old_size or None)
+                    elif operation_type in {3, 5, 9, 10}:
+                        if source is None:
+                            raise ExtractionError(f"payload delta needs the previous partition: {name}")
+                        source_data = _read_extents(source, sources, block_size, old_size or None)
+                        source_hash = _field_values(operation, 9, 2)
+                        if source_hash and hashlib.sha256(source_data).digest() != source_hash[0]:
+                            raise ExtractionError(f"payload source SHA-256 mismatch: {name}")
+                        try:
+                            unpacked = apply_bsdiff(source_data, operation_data, destination_size)
+                        except DeltaError as exc:
+                            raise ExtractionError(str(exc)) from exc
+                    else:
+                        raise ExtractionError(f"unsupported payload operation type {operation_type}")
+                    if len(unpacked) > destination_size:
+                        raise ExtractionError(f"payload operation exceeds destination extents: {name}")
+                    unpacked = unpacked.ljust(destination_size, b"\0")
+                    _write_extents(output_file, destinations, unpacked, block_size)
+            if new_hash and _sha256_prefix(temporary, size) != new_hash:
+                raise ExtractionError(f"new partition SHA-256 mismatch: {name}")
+            temporary.replace(destination)
+        except Exception:
+            temporary.unlink(missing_ok=True)
+            raise
         output.append(destination)
     if not output:
         raise ExtractionError(f"payload.bin contains no partition updates: {path}")
@@ -544,7 +671,37 @@ def _looks_like_archive(path: Path) -> bool:
     }
 
 
-def _process_file(path: Path, result: ExtractionResult, processed: set[Path]) -> None:
+def _merge_sparse_chunks(root: Path) -> None:
+    groups: dict[str, list[tuple[int, Path]]] = {}
+    pattern = re.compile(r"^(?P<part>[A-Za-z0-9_-]+?)(?:\.img)?_sparsechunk\.(?P<index>\d+)$")
+    for directory, _, files in os.walk(root):
+        for filename in files:
+            match = pattern.fullmatch(filename)
+            if match:
+                groups.setdefault(
+                    str(Path(directory) / match.group("part")), []
+                ).append((int(match.group("index")), Path(directory) / filename))
+    for output_name, entries in groups.items():
+        entries.sort(key=lambda item: item[0])
+        if [index for index, _ in entries] != list(range(len(entries))):
+            raise ExtractionError(f"sparse chunk indices are not consecutive: {output_name}")
+        output = Path(output_name + ".img")
+        if output.exists():
+            continue
+        try:
+            merge_sparse_chunks([path for _, path in entries], output)
+        except (OSError, RuntimeError) as exc:
+            raise ExtractionError(f"could not combine sparse chunks for {output.name}: {exc}") from exc
+        for _, path in entries:
+            path.unlink(missing_ok=True)
+
+
+def _process_file(
+    path: Path,
+    result: ExtractionResult,
+    processed: set[Path],
+    source_images: dict[str, Path] | None = None,
+) -> None:
     try:
         resolved = path.resolve()
     except OSError:
@@ -554,7 +711,9 @@ def _process_file(path: Path, result: ExtractionResult, processed: set[Path]) ->
     processed.add(resolved)
     lower = path.name.lower()
     if lower == "payload.bin" or _magic(path, 4) == b"CrAU":
-        _extract_payload(path, result.root / "partitions")
+        images = _extract_payload(path, result.root / "partitions", source_images)
+        for image in images:
+            result.raw_images[_partition_name(image)] = image
         return
     if lower.endswith(".new.dat.br"):
         plain = path.with_suffix("")
@@ -579,7 +738,7 @@ def _process_file(path: Path, result: ExtractionResult, processed: set[Path]) ->
         if command.returncode:
             raise ExtractionError(f"lz4 could not unpack {path}")
         unpacked.write_bytes(command.stdout)
-        _process_file(unpacked, result, processed)
+        _process_file(unpacked, result, processed, source_images)
         return
     if lower.endswith(".zip") or _magic(path, 4).startswith(b"PK"):
         target = result.root / "archives" / path.stem
@@ -591,7 +750,7 @@ def _process_file(path: Path, result: ExtractionResult, processed: set[Path]) ->
         return
     if lower.endswith(".pac"):
         for item in _extract_pac(path, result.root / "pac"):
-            _process_file(item, result, processed)
+            _process_file(item, result, processed, source_images)
         return
     if lower.endswith((".ofp", ".ozip")):
         target = result.root / "archives" / path.stem
@@ -599,15 +758,27 @@ def _process_file(path: Path, result: ExtractionResult, processed: set[Path]) ->
         return
     if lower.startswith("super") or lower in {"super.img", "super_a.img", "super_b.img"}:
         image = _raw_image(path, result.root / "scratch")
-        lpunpack = _require("lpunpack")
         target = result.root / "super" / path.stem
         target.mkdir(parents=True, exist_ok=True)
-        command = _run([lpunpack, str(image), str(target)])
-        if command.returncode:
-            raise ExtractionError(f"lpunpack could not unpack {path}")
+        lpunpack = get_tool("lpunpack")
+        if lpunpack:
+            command = _run([lpunpack, str(image), str(target)])
+            if command.returncode:
+                raise ExtractionError(f"lpunpack could not unpack {path}")
+        else:
+            try:
+                from tools.dynamic_partitions import unpack_super
+
+                outputs = unpack_super(image, target)
+            except (OSError, RuntimeError) as exc:
+                raise ExtractionError(f"could not unpack dynamic partitions: {exc}") from exc
+            for output in outputs:
+                _process_file(output, result, processed, source_images)
         return
     if path.suffix.lower() in {".img", ".bin"} or _is_ext4(path) or _is_erofs(path) or _is_sparse(path):
         if _is_ext4(path) or _is_erofs(path) or _is_sparse(path):
+            raw = _raw_image(path, result.root / "scratch")
+            result.raw_images[_partition_name(path)] = raw
             _extract_partition(path, result.root / "partitions", result.root / "scratch")
 
 
@@ -615,7 +786,11 @@ def _collect_files(root: Path) -> list[Path]:
     return [path for path in root.rglob("*") if path.is_file()]
 
 
-def extract_firmware(source: str | os.PathLike[str], work_dir: str | os.PathLike[str] = "work") -> ExtractionResult:
+def extract_firmware(
+    source: str | os.PathLike[str],
+    work_dir: str | os.PathLike[str] = "work",
+    source_images: dict[str, Path] | None = None,
+) -> ExtractionResult:
     source_path = Path(source).expanduser().resolve()
     if not source_path.exists():
         raise ExtractionError(f"input does not exist: {source_path}")
@@ -633,10 +808,11 @@ def extract_firmware(source: str | os.PathLike[str], work_dir: str | os.PathLike
     result.root.joinpath("scratch").mkdir(parents=True, exist_ok=True)
     processed: set[Path] = set()
     if source_path.is_file():
-        _process_file(source_path, result, processed)
+        _process_file(source_path, result, processed, source_images)
     rounds = 0
     while rounds < 4:
         rounds += 1
+        _merge_sparse_chunks(result.root)
         before = len(processed)
         for path in _collect_files(result.root):
             try:
@@ -645,11 +821,13 @@ def extract_firmware(source: str | os.PathLike[str], work_dir: str | os.PathLike
             except OSError:
                 pass
             if _looks_like_archive(path) or path.name.lower().endswith((".img", ".bin", ".new.dat", ".new.dat.br", ".pac")):
-                _process_file(path, result, processed)
+                _process_file(path, result, processed, source_images)
         if len(processed) == before:
             break
     partitions_dir = result.root / "partitions"
     result.partitions = {path.name: path for path in partitions_dir.iterdir() if path.is_dir()}
+    for image in partitions_dir.glob("*.img"):
+        result.raw_images.setdefault(_partition_name(image), image)
     return result
 
 

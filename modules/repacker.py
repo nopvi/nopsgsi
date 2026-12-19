@@ -8,10 +8,11 @@ import re
 import struct
 import subprocess
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from tools.bin_helper import get_tool
+from modules.signing import SigningError, sign_image
 
 
 class RepackError(RuntimeError):
@@ -21,10 +22,12 @@ class RepackError(RuntimeError):
 @dataclass
 class RepackResult:
     image: Path | None
-    zip_path: Path
+    zip_path: Path | None
     rom_name: str
     rom_version: str
     sha256: str
+    images: dict[str, Path] = field(default_factory=dict)
+    avb_signed: bool = False
 
 
 def _run(command: list[str]) -> subprocess.CompletedProcess:
@@ -62,6 +65,11 @@ def _properties(root: Path) -> dict[str, str]:
 
 def _clean_name(value: str, fallback: str) -> str:
     value = re.sub(r"[^A-Za-z0-9]", "", value).upper()
+    return value or fallback
+
+
+def _clean_output_name(value: str, fallback: str) -> str:
+    value = re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("._-")
     return value or fallback
 
 
@@ -115,11 +123,13 @@ def _make_ext4(root: Path, image: Path) -> None:
         raise RepackError(f"mkfs.ext4 failed: {result.stderr.strip()}")
 
 
-def _make_erofs(root: Path, image: Path, compress_level: int) -> None:
+def _make_erofs(root: Path, image: Path, compress_level: int, compressor: str = "lz4hc") -> None:
     mkfs_erofs = _require("mkfs.erofs")
+    if compressor not in {"lz4", "lz4hc", "lzma"}:
+        raise RepackError(f"unsupported EROFS compressor: {compressor}")
     commands = [
-        [mkfs_erofs, f"-zlz4hc,level={compress_level}", str(image), str(root)],
-        [mkfs_erofs, "-z", "lz4hc", str(image), str(root)],
+        [mkfs_erofs, f"-z{compressor},level={compress_level}", str(image), str(root)],
+        [mkfs_erofs, "-z", compressor, str(image), str(root)],
         [mkfs_erofs, str(image), str(root)],
     ]
     for command in commands:
@@ -127,6 +137,41 @@ def _make_erofs(root: Path, image: Path, compress_level: int) -> None:
         if result.returncode == 0 and image.exists():
             return
     raise RepackError(f"mkfs.erofs failed: {result.stderr.strip()}")
+
+
+def _build_image(
+    root: Path,
+    image: Path,
+    *,
+    partition: str,
+    fs: str,
+    compress_level: int,
+    erofs_format: str | None,
+    sparse: bool,
+    avb_key: str | os.PathLike[str] | None,
+    sign_avb: bool,
+) -> Path:
+    image.parent.mkdir(parents=True, exist_ok=True)
+    if fs == "ext4":
+        _make_ext4(root, image)
+    elif fs == "erofs":
+        _make_erofs(root, image, compress_level, erofs_format or "lz4hc")
+    else:
+        raise RepackError("filesystem must be ext4 or erofs")
+    if sign_avb:
+        try:
+            sign_image(image, partition_name=partition, key=avb_key)
+        except SigningError as exc:
+            raise RepackError(str(exc)) from exc
+    if sparse:
+        sparse_path = image.with_name(f"{image.stem}.sparse.img")
+        img2simg = get_tool("img2simg")
+        result = _run([img2simg, str(image), str(sparse_path)]) if img2simg else None
+        if result is None or result.returncode:
+            _sparse_image(image, sparse_path)
+        image.unlink()
+        sparse_path.replace(image)
+    return image
 
 
 def _sparse_image(source: Path, destination: Path) -> None:
@@ -177,12 +222,24 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _info_text(image_name: str, digest: str, fs: str) -> str:
+def _info_text(
+    image_name: str,
+    digest: str,
+    fs: str,
+    *,
+    images: dict[str, Path] | None = None,
+    avb_signed: bool = False,
+) -> str:
+    image_lines = [f"Image: {image_name}"]
+    if images:
+        image_lines = [f"Image ({name}): {path.name}" for name, path in images.items()]
     return (
-        "nopsgsi GSI\n"
-        f"Image: {image_name}\n"
+        "nopsgsi by nopvi\n"
+        + "\n".join(image_lines)
+        + "\n"
         f"SHA256: {digest}\n"
         f"Filesystem: {fs}\n\n"
+        f"AVB: {'signed' if avb_signed else 'unsigned'}\n\n"
         "fastboot reboot fastboot\n"
         f"fastboot flash system {image_name}\n"
         "fastboot reboot\n\n"
@@ -199,17 +256,43 @@ def _write_zip(zip_path: Path, image: Path, info: str, compress_level: int) -> N
         archive.write(image, image.name)
 
 
-def repack_system(
-    source_root: str | os.PathLike[str],
+def _write_images_zip(
+    zip_path: Path,
+    images: dict[str, Path],
+    info: str,
+    compress_level: int,
+) -> None:
+    method = zipfile.ZIP_STORED if compress_level == 0 else zipfile.ZIP_DEFLATED
+    with zipfile.ZipFile(
+        zip_path,
+        "w",
+        compression=method,
+        compresslevel=compress_level if method else None,
+    ) as archive:
+        archive.writestr("INFO.txt", info)
+        for image in images.values():
+            archive.write(image, image.name)
+
+
+def repack_build(
+    partition_roots: dict[str, str | os.PathLike[str]],
     output_dir: str | os.PathLike[str] = "output",
+    *,
     fs: str = "ext4",
     sparse: bool = False,
     keep_img: bool = False,
     compress_level: int = 6,
     rom_name: str | None = None,
     rom_ver: str | None = None,
+    output_name: str | None = None,
+    erofs_format: str | None = None,
+    sign_avb: bool = False,
+    avb_key: str | os.PathLike[str] | None = None,
+    compress_zip: bool = True,
 ) -> RepackResult:
-    root = Path(source_root).expanduser().resolve()
+    if not partition_roots or "system" not in partition_roots:
+        raise RepackError("a system partition is required")
+    root = Path(partition_roots["system"]).expanduser().resolve()
     if not root.is_dir():
         raise RepackError(f"system tree does not exist: {root}")
     fs = fs.lower()
@@ -219,30 +302,85 @@ def repack_system(
         raise RepackError("compress level must be between 0 and 9")
     name = _clean_name(rom_name or detect_rom_name(root), "NOPSGSI")
     version = _clean_name(rom_ver or detect_rom_version(root), "UNKNOWN")
+    base_name = _clean_output_name(
+        output_name or f"{name}_{version}_NOPSGSI-AB", "NOPSGSI-AB"
+    )
     destination = Path(output_dir).expanduser().resolve()
     destination.mkdir(parents=True, exist_ok=True)
-    filename = f"{name}_{version}_NOPSGSI-AB.img"
-    image = destination / filename
-    if fs == "ext4":
-        _make_ext4(root, image)
-    else:
-        _make_erofs(root, image, compress_level)
-    final_image = image
-    if sparse:
-        sparse_path = destination / f"{image.stem}.sparse.img"
-        img2simg = get_tool("img2simg")
-        result = _run([img2simg, str(image), str(sparse_path)]) if img2simg else None
-        if result is None or result.returncode:
-            _sparse_image(image, sparse_path)
-        image.unlink()
-        sparse_path.replace(image)
-    digest = _sha256(image)
-    zip_path = destination / f"{name}_{version}_NOPSGSI-AB.zip"
-    _write_zip(zip_path, image, _info_text(image.name, digest, fs), compress_level)
+    image_paths: dict[str, Path] = {}
+    for partition, partition_root in partition_roots.items():
+        source = Path(partition_root).expanduser().resolve()
+        if not source.is_dir():
+            raise RepackError(f"{partition} tree does not exist: {source}")
+        filename = f"{base_name}.img" if partition == "system" else f"{base_name}-{partition}.img"
+        image_paths[partition] = _build_image(
+            source,
+            destination / filename,
+            partition=partition,
+            fs=fs,
+            compress_level=compress_level,
+            erofs_format=erofs_format,
+            sparse=sparse,
+            avb_key=avb_key,
+            sign_avb=sign_avb,
+        )
+    digests = {name: _sha256(path) for name, path in image_paths.items()}
+    info = _info_text(
+        image_paths["system"].name,
+        digests["system"],
+        fs if not erofs_format else f"erofs/{erofs_format}",
+        images=image_paths,
+        avb_signed=sign_avb,
+    )
+    zip_path: Path | None = None
+    if compress_zip:
+        zip_path = destination / f"{base_name}.zip"
+        _write_images_zip(zip_path, image_paths, info, compress_level)
+    retained = image_paths if keep_img else {}
     if not keep_img:
-        image.unlink()
-        final_image = None
-    return RepackResult(final_image, zip_path, name, version, digest)
+        for image in image_paths.values():
+            image.unlink(missing_ok=True)
+    return RepackResult(
+        retained.get("system"),
+        zip_path,
+        name,
+        version,
+        digests["system"],
+        retained,
+        sign_avb,
+    )
+
+
+def repack_system(
+    source_root: str | os.PathLike[str],
+    output_dir: str | os.PathLike[str] = "output",
+    fs: str = "ext4",
+    sparse: bool = False,
+    keep_img: bool = False,
+    compress_level: int = 6,
+    rom_name: str | None = None,
+    rom_ver: str | None = None,
+    output_name: str | None = None,
+    erofs_format: str | None = None,
+    sign_avb: bool = False,
+    avb_key: str | os.PathLike[str] | None = None,
+    compress_zip: bool = True,
+) -> RepackResult:
+    return repack_build(
+        {"system": source_root},
+        output_dir,
+        fs=fs,
+        sparse=sparse,
+        keep_img=keep_img,
+        compress_level=compress_level,
+        rom_name=rom_name,
+        rom_ver=rom_ver,
+        output_name=output_name,
+        erofs_format=erofs_format,
+        sign_avb=sign_avb,
+        avb_key=avb_key,
+        compress_zip=compress_zip,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

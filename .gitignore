@@ -1,5 +1,7 @@
 __pycache__/
 *.py[cod]
 work/
+tmp/
 out/
 *.log
+.build.lock

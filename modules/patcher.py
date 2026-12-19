@@ -64,6 +64,13 @@ CRASH_SERVICE_WORDS = (
 
 def _system_dir(root: Path) -> Path:
     candidate = root / "system"
+    if (root / "build.prop").is_file():
+        return root
+    if (candidate / "build.prop").is_file():
+        return candidate
+    nested = candidate / "system"
+    if (nested / "build.prop").is_file():
+        return nested
     return candidate if candidate.is_dir() else root
 
 

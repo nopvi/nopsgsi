@@ -18,6 +18,7 @@ class MergeResult:
     sources: dict[str, list[Path]] = field(default_factory=dict)
     file_contexts: Path | None = None
     fs_config: Path | None = None
+    partition_roots: dict[str, Path] = field(default_factory=dict)
 
 
 def _copy_xattrs(source: Path, destination: Path) -> None:
@@ -150,11 +151,13 @@ def merge_partitions(
     extracted_root: str | os.PathLike[str],
     work_dir: str | os.PathLike[str] = "work",
     output_name: str = "system",
+    merge: bool = True,
 ) -> MergeResult:
     source_root = Path(extracted_root).expanduser().resolve()
     if not source_root.is_dir():
         raise MergeError(f"extracted directory does not exist: {source_root}")
-    output_root = Path(work_dir).expanduser() / output_name
+    work_root = Path(work_dir).expanduser()
+    output_root = work_root / (output_name if merge else "partitions")
     output_root.mkdir(parents=True, exist_ok=True)
     found = _partition_sources(source_root)
     if not found and (source_root / "system").is_dir():
@@ -170,13 +173,17 @@ def merge_partitions(
         "tr_product": ["tr_product_a", "tr_product_b", "tr_product"],
     }
     selected: dict[str, list[Path]] = {}
+    partition_roots: dict[str, Path] = {}
     for target, names in groups.items():
         sources = _select_sources(found, names)
         if sources:
             selected[target] = sources
             destination = output_root / target
+            if not merge and target == "system":
+                destination = work_root / "system"
             for index, source in enumerate(sources):
                 _copy_entry(source, destination, overwrite=index == 0)
+            partition_roots[target] = destination
 
     context_lines: list[str] = []
     fs_lines: list[str] = []
@@ -195,8 +202,12 @@ def merge_partitions(
             fs_lines.extend(_read_metadata(source, ("fs_config", "etc/fs_config", "config/fs_config")))
     context_lines = list(dict.fromkeys(context_lines))
     fs_lines = list(dict.fromkeys(fs_lines))
-    file_contexts, fs_config = _write_metadata(output_root, context_lines, fs_lines)
-    return MergeResult(output_root, selected, file_contexts, fs_config)
+    metadata_root = output_root if merge else partition_roots.get("system", work_root / "system")
+    file_contexts, fs_config = _write_metadata(metadata_root, context_lines, fs_lines)
+    root = output_root if merge else partition_roots.get("system", work_root / "system")
+    if "system" not in partition_roots:
+        raise MergeError("firmware contains no system partition")
+    return MergeResult(root, selected, file_contexts, fs_config, partition_roots)
 
 
 def main(argv: list[str] | None = None) -> int:

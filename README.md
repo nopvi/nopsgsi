@@ -6,19 +6,33 @@
 
 ```bash
 ./setup.sh
+# or, on supported desktop distributions:
+python3 setup_host.py
 ```
 
 The setup script installs `aria2`, `curl`, Android sparse tools, `lpunpack`, `lpmake`, `simg2img`, ext4 and EROFS tools, archive tools, compression tools, OpenSSL, `zip`, and Git LFS where the package manager provides them. Google Drive support uses `gdown` when it is available.
 
 ## Usage
 
-Use a local file or a URL with the main command:
+Use a local file or a URL with the one-shot command:
 
 ```bash
 python3 nopsgsi.py -i firmware.zip
 python3 nopsgsi.py --url 'https://example.invalid/firmware.zip' --fs ext4 --sparse
 python3 urltogsi.py 'https://example.invalid/firmware.zip' --debloat light --keep-img
 ```
+
+For named builds with persistent work trees and rebuild support:
+
+```bash
+python3 cli.py build myrom firmware.zip --compress
+python3 cli.py build myrom 'https://example.invalid/firmware.zip' --format lz4hc --compress
+python3 cli.py rebuild myrom --compress
+python3 cli.py list
+python3 cli.py clean --yes
+```
+
+Build trees are stored under `tmp/<name>/` and output files under `out/<name>/`. Named builds use the AOSP AVB test key by default; pass `--no-avb` to create an unsigned image or `--avb-key` to provide an RSA private key.
 
 The default pipeline downloads into `work/downloads/`, extracts the input, merges SAR partitions, applies the boot and VNDK patches, runs the selected debloat mode, and writes a zip into `output/`. Downloaded files are removed after a successful or failed run unless `--keep-download` is set.
 
@@ -57,7 +71,7 @@ python3 scripts/fetch_vndk_apex.py --configure-lfs
 
 - [Dai-doz/ProjectDozG-Tools](https://github.com/Dai-doz/ProjectDozG-Tools) — VNDK APEX files for v29–v34.
 - [ponces/treble_aosp](https://github.com/ponces/treble_aosp) and Google AOSP GSI images — VNDK source images.
-- Android Open Source Project (AOSP) — `lpunpack`, `simg2img`, and `img2simg`.
+- Android Open Source Project (AOSP) — `lpunpack`, `simg2img`, `img2simg`, and AVB tooling.
 - `pacextractor` — Unisoc `.pac` firmware extraction.
 - `payload-dumper-go` — A/B OTA `payload.bin` extraction.
 - `erofs-utils` — `mkfs.erofs` and `fsck.erofs`.
@@ -66,6 +80,14 @@ python3 scripts/fetch_vndk_apex.py --configure-lfs
 - `aria2`, `curl`, and `gdown` — downloads.
 - Git LFS — large APEX file storage.
 - Author and maintainer: `nopvi` (`anothernop`).
+
+## Development
+
+Run the focused regression tests with:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
 
 ## Firmware link test
 

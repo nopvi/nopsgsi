@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import struct
 import sys
+import os
+import shutil
 from pathlib import Path
 
 
 BLOCK_SIZE = 4096
+SPARSE_MAGIC = 0xED26FF3A
 
 
 def unsparse(source: Path, destination: Path) -> None:
@@ -83,3 +86,80 @@ def main(mode: str, argv: list[str]) -> int:
     else:
         sparse(source, destination)
     return 0
+
+
+def _is_sparse(path: Path) -> bool:
+    try:
+        with path.open("rb") as stream:
+            return struct.unpack("<I", stream.read(4))[0] == SPARSE_MAGIC
+    except (OSError, struct.error):
+        return False
+
+
+def _expand(stream, output, offset: int) -> int:
+    start = stream.tell()
+    header = stream.read(28)
+    if len(header) != 28 or struct.unpack("<I", header[:4])[0] != SPARSE_MAGIC:
+        stream.seek(start)
+        output.seek(offset)
+        shutil.copyfileobj(stream, output, 1024 * 1024)
+        return output.tell()
+    magic, major, _, file_header, chunk_header, block_size, blocks, chunks, _ = struct.unpack(
+        "<IHHHHIIII", header
+    )
+    if magic != SPARSE_MAGIC or major != 1 or block_size == 0:
+        raise RuntimeError("invalid sparse header")
+    if file_header > 28:
+        stream.seek(file_header - 28, os.SEEK_CUR)
+    output.seek(offset)
+    written_blocks = 0
+    for _ in range(chunks):
+        raw_header = stream.read(chunk_header)
+        if len(raw_header) < 12:
+            raise RuntimeError("truncated sparse chunk header")
+        kind, _, count, total_size = struct.unpack("<HHII", raw_header[:12])
+        if chunk_header > 12:
+            stream.seek(chunk_header - 12, os.SEEK_CUR)
+        size = count * block_size
+        if total_size < chunk_header:
+            raise RuntimeError("invalid sparse chunk size")
+        if kind == 0xCAC1:
+            data = stream.read(size)
+            if len(data) != size:
+                raise RuntimeError("truncated sparse raw chunk")
+            output.write(data)
+        elif kind == 0xCAC2:
+            pattern = stream.read(4)
+            if len(pattern) != 4:
+                raise RuntimeError("truncated sparse fill chunk")
+            output.write(pattern * (size // 4))
+        elif kind in {0xCAC3, 0xCAC4}:
+            output.seek(size, os.SEEK_CUR)
+            if kind == 0xCAC4:
+                stream.seek(4, os.SEEK_CUR)
+        else:
+            raise RuntimeError(f"unknown sparse chunk 0x{kind:04x}")
+        written_blocks += count
+    if written_blocks != blocks:
+        raise RuntimeError("sparse block count does not match header")
+    return max(output.tell(), offset + blocks * block_size)
+
+
+def merge_sparse_chunks(paths: list[Path], destination: Path) -> None:
+    if not paths:
+        raise RuntimeError("no sparse chunks supplied")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(destination.name + ".partial")
+    end = 0
+    try:
+        with temporary.open("wb") as output:
+            for path in paths:
+                with path.open("rb") as stream:
+                    end = max(end, _expand(stream, output, 0 if _is_sparse(path) else end))
+            output.truncate(end)
+        if end == 0:
+            raise RuntimeError("sparse chunks produced an empty image")
+        temporary.replace(destination)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
