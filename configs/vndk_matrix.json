@@ -1,16 +1,47 @@
 {
-  "schema_version": 1,
-  "android": {
-    "9":  {"sdk": 28, "vndk_apex": null},
-    "10": {"sdk": 29, "vndk_apex": 29},
-    "11": {"sdk": 30, "vndk_apex": 30},
-    "12": {"sdk": 31, "vndk_apex": 31},
-    "12L": {"sdk": 32, "vndk_apex": 32},
-    "13": {"sdk": 33, "vndk_apex": 33},
-    "14": {"sdk": 34, "vndk_apex": 34},
-    "15": {"sdk": 35, "vndk_apex": 35},
-    "16": {"sdk": 36, "vndk_apex": 36},
-    "17": {"sdk": 37, "vndk_apex": 37}
+  "v29": {
+    "android": "10",
+    "compatibility": ["android11", "android12", "android13", "android14", "android15", "android16", "android17"],
+    "apex": "com.android.vndk.v29.apex"
   },
-  "supported_apex_versions": [29, 30, 31, 32, 33, 34, 35, 36, 37]
+  "v30": {
+    "android": "11",
+    "compatibility": ["android12", "android13", "android14", "android15", "android16", "android17"],
+    "apex": "com.android.vndk.v30.apex"
+  },
+  "v31": {
+    "android": "12",
+    "compatibility": ["android13", "android14", "android15", "android16", "android17"],
+    "apex": "com.android.vndk.v31.apex"
+  },
+  "v32": {
+    "android": "12L",
+    "compatibility": ["android13", "android14", "android15", "android16", "android17"],
+    "apex": "com.android.vndk.v32.apex"
+  },
+  "v33": {
+    "android": "13",
+    "compatibility": ["android14", "android15", "android16", "android17"],
+    "apex": "com.android.vndk.v33.apex"
+  },
+  "v34": {
+    "android": "14",
+    "compatibility": ["android15", "android16", "android17"],
+    "apex": "com.android.vndk.v34.apex"
+  },
+  "v35": {
+    "android": "15",
+    "compatibility": ["android16", "android17"],
+    "apex": "com.android.vndk.v35.apex"
+  },
+  "v36": {
+    "android": "16",
+    "compatibility": ["android17"],
+    "apex": "com.android.vndk.v36.apex"
+  },
+  "v37": {
+    "android": "17",
+    "compatibility": [],
+    "apex": "com.android.vndk.v37.apex"
+  }
 }
