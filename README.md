@@ -69,9 +69,10 @@ python3 scripts/fetch_vndk_apex.py --configure-lfs
 
 ## Credits
 
+- [MysticGSI](https://github.com/MysticGSI/mysticgsi) — reference for the named build lifecycle, firmware extraction, partition handling, patching, and image workflow.
 - [Dai-doz/ProjectDozG-Tools](https://github.com/Dai-doz/ProjectDozG-Tools) — VNDK APEX files for v29–v34.
 - [ponces/treble_aosp](https://github.com/ponces/treble_aosp) and Google AOSP GSI images — VNDK source images.
-- Android Open Source Project (AOSP) — `lpunpack`, `simg2img`, `img2simg`, and AVB tooling.
+- [Android Open Source Project (AOSP)](https://android.googlesource.com/platform/external/avb/) — `lpunpack`, `simg2img`, `img2simg`, and the bundled AVB tooling.
 - `pacextractor` — Unisoc `.pac` firmware extraction.
 - `payload-dumper-go` — A/B OTA `payload.bin` extraction.
 - `erofs-utils` — `mkfs.erofs` and `fsck.erofs`.
