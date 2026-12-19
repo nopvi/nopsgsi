@@ -11,7 +11,7 @@ from modules.debloat import DebloatError, debloat_tree
 from modules.downloader import DownloadError, download_input, remove_download
 from modules.extractor import ExtractionError, extract_firmware
 from modules.merger import MergeError, merge_partitions
-from modules.patcher import PatchError, apply_patches
+from modules.patcher import PatchError, apply_patches, available_local_vndk
 from modules.repacker import RepackError, repack_system
 
 
@@ -62,6 +62,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"merged: {merged.root}")
         if args.merge_only:
             return 0
+        local_vndk = available_local_vndk()
+        detected = ",".join(f"v{version}" for version in local_vndk) or "none"
+        print(f"local VNDK APEX: {detected}")
         patch_result = apply_patches(merged.root, args.target_vndk)
         print(f"patched: {len(patch_result.changed_files)} files, {len(patch_result.copied_apex)} VNDK APEX")
         debloat_result = debloat_tree(merged.root, args.debloat)
