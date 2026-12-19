@@ -1,54 +1,58 @@
 # nopsgsi
 
-`nopsgsi.py` extracts Android firmware and partition images, merges SAR and dynamic partitions into a system tree, applies cross-vendor compatibility cleanup, and builds an ext4 or EROFS image plus a verified ZIP.
+`nopsgsi` converts OEM firmware and GSI archives into a Project Treble system image. It is written in Python 3 and Bash and uses local system utilities for filesystem and dynamic partition work.
 
-The toolkit uses Python 3 and system image/archive utilities. It does not include or use code from third-party GSI porting projects. Run `sudo ./setup.sh` on Debian/Ubuntu or Arch/CachyOS to install packaged dependencies. Stock Ubuntu 24.04 packages provide `simg2img` and `img2simg`, but do not provide `lpunpack`, `lpmake`, or `e2fsdroid`; setup reports those missing tools, which must be installed from a local Android platform build before processing dynamic images or repacking ext4.
+## Install
+
+```bash
+./setup.sh
+```
+
+The setup script installs `aria2`, `curl`, Android sparse tools, `lpunpack`, `lpmake`, `simg2img`, ext4 and EROFS tools, archive tools, compression tools, OpenSSL, `zip`, and Git LFS where the package manager provides them. Google Drive support uses `gdown` when it is available.
 
 ## Usage
 
-```bash
-python3 nopsgsi.py --input firmware.zip --work-dir work --output-dir out
-python3 nopsgsi.py --input super.img --fs erofs --sparse --debloat light
-python3 nopsgsi.py --input payload.bin --target-vndk 33 --rom-name MyROM --rom-ver 14
-python3 nopsgsi.py --resume --work-dir work --output-dir out --keep-img
-python3 nopsgsi.py --resume-from patch --work-dir work --output-dir out
-```
-
-The default image name is `<ROM>_<Android-version>_NOPSGSI-AB.img`; the corresponding ZIP contains the image and `INFO.txt`. By default the image is removed after ZIP verification. `--keep-img` retains it. `--resume` reuses completed stage markers in the work directory; `--resume-from` starts from an existing intermediate tree.
-
-For `.ofp`/`.ozip` variants encrypted with an OEM key, supply a decrypted archive or raw partition image, or set `NOPSGSI_OFP_AES_KEY` / `NOPSGSI_OZIP_AES_KEY` and the corresponding `_AES_IV` variables to hexadecimal values. Cipher mode and encrypted header length can be set with `_AES_CIPHER` and `_AES_SKIP`. Delta OTA payloads with source-dependent operations need a full payload or source partition; raw, bzip2, xz, and zstd replace operations are handled directly.
-
-## VNDK APEX files
-
-The repository tracks the manifest and helper, but does not ship fabricated or unverified APEX binaries. Place authorized arm64 VNDK APEX files in `apex/vndk/` and run:
+Use a local file or a URL with the main command:
 
 ```bash
-python3 scripts/fetch_vndk_apex.py --source-dir /path/to/official/apexes --require-all
+python3 nopsgsi.py -i firmware.zip
+python3 nopsgsi.py --url 'https://example.invalid/firmware.zip' --fs ext4 --sparse
+python3 urltogsi.py 'https://example.invalid/firmware.zip' --debloat light --keep-img
 ```
 
-The helper validates the APEX ZIP structure and updates exact byte sizes and SHA256 hashes. `--target-vndk all` injects every valid local version; a specific request such as `--target-vndk 33` fails when that version is unavailable. Existing platform SELinux mapping CIL files are retained; missing mappings are reported instead of replaced with empty policy files.
+The default pipeline downloads into `work/downloads/`, extracts the input, merges SAR partitions, applies the boot and VNDK patches, runs the selected debloat mode, and writes a zip into `output/`. Downloaded files are removed after a successful or failed run unless `--keep-download` is set.
 
-| Android | SDK | VNDK APEX |
-| --- | ---: | ---: |
-| 9 | 28 | none |
-| 10 | 29 | v29 |
-| 11 | 30 | v30 |
-| 12 | 31 | v31 |
-| 12L | 32 | v32 |
-| 13 | 33 | v33 |
-| 14 | 34 | v34 |
-| 15 | 35 | v35 |
-| 16 | 36 | v36 |
-| 17 | 37 | v37 |
+Useful options:
 
-## Firmware test image
+```text
+--target-vndk all|29,30,...,37
+--debloat none|light|aggressive
+--fs ext4|erofs
+--sparse
+--keep-img
+--compress-level 0-9
+--rom-name NAME --rom-ver VERSION
+--extract-only
+--merge-only
+```
 
-The Motorola XT2605-3 RETBR firmware URL supplied for this project is a 5.25 GB archive. Its ZIP directory can be read with HTTP byte ranges; it contains 24 `super.img_sparsechunk.*` files, `vendor_boot.img`, and the usual Motorola flash metadata. Run the toolkit against a local download with sufficient disk space:
+The output names are `<ROM>_<ANDROID_VERSION>_NOPSGSI-AB.img` and `.zip`. The zip contains `INFO.txt` with the SHA256 and fastboot commands.
+
+## Modules
+
+- `modules/downloader.py` handles direct HTTP(S), Google Drive, MediaFire, Pixeldrain, GoFile, SourceForge, OneDrive, Dropbox, and Mega links.
+- `modules/extractor.py` handles PAC, payload, OFP/OZIP, Samsung tar, dat.br, dynamic partition, ext4, and EROFS inputs.
+- `modules/merger.py` creates a system-as-root tree and keeps file metadata, symlinks, xattrs, file contexts, and fs config data where the host permits it.
+- `modules/patcher.py` applies VINTF, init, fstab, SELinux, build property, and VNDK compatibility changes.
+- `modules/debloat.py` uses a protected whitelist for light and aggressive removal modes.
+- `modules/repacker.py` creates ext4 or EROFS images, Android sparse images, and flashable zip files.
+
+VNDK APEX packages are tracked only when valid local files are available. To search the workspace, home directory, `/tmp`, and `/content` and update the manifest:
 
 ```bash
-python3 nopsgsi.py --input XT2605-3_MARVEL_RETBR_17_V1TMS35H.3-45-3-2-9_subsidy-DEFAULT_regulatory-DEFAULT_cid50_CFC.xml.zip
+python3 scripts/fetch_vndk_apex.py --configure-lfs
 ```
 
-## Configuration
+## Firmware link test
 
-`configs/whitelist.json` lists protected platform and telephony components. `configs/blacklist.json` provides conservative light and aggressive app-removal rules. `configs/vndk_matrix.json` maps Android releases to SDK and VNDK versions.
+[Motorola LAMY RETUS Android 16 firmware](https://mirrors.lolinet.com/firmware/lenomola/2026/lamy/official/RETUS/XT2619-1_LAMY_RETUS_16_W2WDS36.68-32-4-1-7_subsidy-DEFAULT_regulatory-DEFAULT_cid50_CFC.xml.zip)
