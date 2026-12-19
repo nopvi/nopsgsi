@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -22,6 +23,8 @@ class PatchResult:
 
 
 VNDK_VERSIONS = tuple(range(29, 38))
+REPO_ROOT = Path(__file__).resolve().parents[1]
+LOCAL_VNDK_DIR = REPO_ROOT / "apex" / "vndk"
 DEVICE_INIT_WORDS = (
     "qcom",
     "msm",
@@ -93,7 +96,7 @@ def _copy_apexes(root: Path, apex_root: Path, versions: list[int]) -> list[Path]
     copied: list[Path] = []
     for version in versions:
         source = apex_root / f"com.android.vndk.v{version}.apex"
-        if not source.is_file():
+        if not source.is_file() or not zipfile.is_zipfile(source):
             continue
         target = destination / source.name
         shutil.copyfile(source, target)
@@ -340,7 +343,9 @@ def apply_patches(
     if not system_root.is_dir():
         raise PatchError(f"merged system directory does not exist: {system_root}")
     versions = _target_versions(target_vndk)
-    apex_path = Path(apex_root).expanduser().resolve() if apex_root else Path(__file__).resolve().parents[1] / "apex" / "vndk"
+    apex_path = LOCAL_VNDK_DIR
+    if apex_root is not None and Path(apex_root).expanduser().resolve() != apex_path:
+        raise PatchError(f"VNDK APEX files must come from {apex_path}")
     copied = _copy_apexes(system_root, apex_path, versions)
     changed = _write_compat_files(system_root, versions, apex_path)
     changed.extend(_clean_sepolicy(system_root))
@@ -357,10 +362,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Patch a merged system image")
     parser.add_argument("root")
     parser.add_argument("--target-vndk", default="all")
-    parser.add_argument("--apex-root")
     args = parser.parse_args(argv)
     try:
-        result = apply_patches(args.root, args.target_vndk, args.apex_root)
+        result = apply_patches(args.root, args.target_vndk)
     except PatchError as exc:
         parser.error(str(exc))
     print(f"target VNDK: {','.join(str(item) for item in result.target_vndk)}")
