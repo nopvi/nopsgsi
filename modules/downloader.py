@@ -7,7 +7,6 @@ import http.cookiejar
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import urllib.error
@@ -15,6 +14,8 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+
+from tools.bin_helper import get_tool
 
 
 class DownloadError(RuntimeError):
@@ -143,10 +144,11 @@ def _direct_download(url: str, download_dir: Path, filename: str | None = None) 
     filename = _safe_filename(filename or _remote_filename(url) or _filename_from_url(url))
     destination = download_dir / filename
 
-    if shutil.which("aria2c"):
+    aria2c = get_tool("aria2c")
+    if aria2c:
         result = _run(
             [
-                "aria2c",
+                aria2c,
                 "-x",
                 "16",
                 "-s",
@@ -166,10 +168,11 @@ def _direct_download(url: str, download_dir: Path, filename: str | None = None) 
             _check_download(destination)
             return destination
 
-    if shutil.which("curl"):
+    curl = get_tool("curl")
+    if curl:
         result = _run(
             [
-                "curl",
+                curl,
                 "-L",
                 "--fail",
                 "--retry",
@@ -198,10 +201,11 @@ def _google_id(url: str) -> str | None:
 
 
 def _google_download(url: str, download_dir: Path) -> Path:
-    if shutil.which("gdown"):
+    gdown = get_tool("gdown")
+    if gdown:
         expected = _filename_from_url(url)
         destination = download_dir / expected
-        result = _run(["gdown", "--fuzzy", "-O", str(destination), url])
+        result = _run([gdown, "--fuzzy", "-O", str(destination), url])
         if result.returncode == 0 and destination.exists():
             _check_download(destination)
             return destination
@@ -323,7 +327,7 @@ def _gofile_download(url: str, download_dir: Path) -> Path:
 
 
 def _mega_download(url: str, download_dir: Path) -> Path:
-    tool = shutil.which("mega-get") or shutil.which("megadl")
+    tool = get_tool("mega-get") or get_tool("megadl")
     if not tool:
         raise DownloadError("Mega links need mega-get or megadl; install the Mega command-line client")
     before = {path.resolve() for path in download_dir.glob("*")}
