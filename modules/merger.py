@@ -1,125 +1,220 @@
+"""Merge Android partitions into a system-as-root directory."""
+
 from __future__ import annotations
 
-import logging
 import os
-import re
-import stat
+import shutil
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from .common import NopsgsiError, copy_tree
 
-LOG = logging.getLogger("nopsgsi.merger")
-PARTITION_TARGETS = {
-    "product": "product",
-    "system_ext": "system_ext",
-    "mi_ext": "mi_ext",
-    "my_product": "my_product",
-    "my_region": "my_region",
-    "tr_product": "tr_product",
-    "tr_mi": "tr_mi",
-    "tr_region": "tr_region",
-}
+class MergeError(RuntimeError):
+    pass
 
 
-def _pick(partitions: dict[str, Path], stem: str) -> Path | None:
-    for name in (f"{stem}_a", f"{stem}_b", stem):
-        if name in partitions:
-            return partitions[name]
-    return None
+@dataclass
+class MergeResult:
+    root: Path
+    sources: dict[str, list[Path]] = field(default_factory=dict)
+    file_contexts: Path | None = None
+    fs_config: Path | None = None
 
 
-def _clear_conflicting_link(path: Path) -> None:
-    if path.is_symlink():
-        path.unlink()
-    elif path.exists() and not path.is_dir():
-        path.unlink()
-
-
-def _relative_paths(root: Path):
-    for current, dirs, files in os.walk(root, followlinks=False):
-        base = Path(current)
-        for name in dirs + files:
-            item = base / name
-            yield item, "/" + item.relative_to(root).as_posix()
-
-
-def generate_metadata(root: Path, file_contexts: Path, fs_config: Path) -> None:
-    """Write complete path metadata with conservative system_file fallbacks."""
-    context_lines = []
-    for source in root.rglob("*file_contexts*"):
-        if not source.is_file() or source == file_contexts:
-            continue
-        for line in source.read_text(errors="replace").splitlines():
-            stripped = line.strip()
-            if stripped and not stripped.startswith("#") and stripped not in context_lines:
-                context_lines.append(stripped)
-    context_lines.extend([
-        r"/ u:object_r:rootfs:s0",
-        r"/system(/.*)? u:object_r:system_file:s0",
-        r"/product(/.*)? u:object_r:system_file:s0",
-        r"/system_ext(/.*)? u:object_r:system_file:s0",
-        r"/mi_ext(/.*)? u:object_r:system_file:s0",
-        r"/my_product(/.*)? u:object_r:system_file:s0",
-        r"/my_region(/.*)? u:object_r:system_file:s0",
-        r"/tr_product(/.*)? u:object_r:system_file:s0",
-        r"/tr_mi(/.*)? u:object_r:system_file:s0",
-        r"/tr_region(/.*)? u:object_r:system_file:s0",
-    ])
-    fs_lines = []
-    seen = set()
-    for item, android_path in _relative_paths(root):
+def _copy_xattrs(source: Path, destination: Path) -> None:
+    try:
+        names = os.listxattr(source, follow_symlinks=False)
+    except (AttributeError, OSError):
+        return
+    for name in names:
         try:
-            metadata = item.lstat()
+            value = os.getxattr(source, name, follow_symlinks=False)
+            os.setxattr(destination, name, value, follow_symlinks=False)
+        except (AttributeError, OSError):
+            pass
+
+
+def _copy_stat(source: Path, destination: Path) -> None:
+    try:
+        shutil.copystat(source, destination, follow_symlinks=False)
+    except OSError:
+        pass
+    try:
+        stat = source.stat(follow_symlinks=False)
+        os.chown(destination, stat.st_uid, stat.st_gid, follow_symlinks=False)
+    except (AttributeError, OSError):
+        pass
+    _copy_xattrs(source, destination)
+
+
+def _remove_destination(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink(missing_ok=True)
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def _copy_entry(source: Path, destination: Path, overwrite: bool = True) -> None:
+    if source.is_symlink():
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.exists() or destination.is_symlink():
+            if not overwrite:
+                return
+            _remove_destination(destination)
+        destination.symlink_to(os.readlink(source))
+        _copy_stat(source, destination)
+        return
+    if source.is_dir():
+        if destination.exists() and not destination.is_dir():
+            if not overwrite:
+                return
+            _remove_destination(destination)
+        destination.mkdir(parents=True, exist_ok=True)
+        for child in source.iterdir():
+            _copy_entry(child, destination / child.name, overwrite=overwrite)
+        _copy_stat(source, destination)
+        return
+    if source.is_file():
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.exists() or destination.is_symlink():
+            if not overwrite:
+                return
+            _remove_destination(destination)
+        shutil.copyfile(source, destination, follow_symlinks=False)
+        _copy_stat(source, destination)
+
+
+def _partition_sources(root: Path) -> dict[str, list[Path]]:
+    found: dict[str, list[Path]] = {}
+    partition_dir = root / "partitions"
+    if partition_dir.is_dir():
+        for child in sorted(partition_dir.iterdir()):
+            if child.is_dir():
+                found.setdefault(child.name, []).append(child)
+    ignored = {"input", "archives", "scratch", "pac", "super", "partitions"}
+    for child in sorted(root.iterdir()):
+        if child.name in ignored or not child.is_dir():
+            continue
+        if child.name in {"system", "product", "system_ext", "mi_ext", "my_product", "tr_product"}:
+            found.setdefault(child.name, []).append(child)
+    return found
+
+
+def _select_sources(found: dict[str, list[Path]], names: list[str]) -> list[Path]:
+    selected: list[Path] = []
+    for name in names:
+        selected.extend(found.get(name, []))
+    return selected
+
+
+def _read_metadata(source: Path, names: tuple[str, ...]) -> list[str]:
+    lines: list[str] = []
+    for name in names:
+        path = source / name
+        if not path.is_file():
+            continue
+        try:
+            content = path.read_text(errors="replace").splitlines()
         except OSError:
             continue
-        mode = stat.S_IMODE(metadata.st_mode)
-        uid, gid = metadata.st_uid, metadata.st_gid
-        if android_path.startswith("/system/apex/") and android_path.endswith(".apex"):
-            uid, gid, mode = 0, 0, 0o644
-        fs_lines.append(f"{android_path.lstrip('/')} {uid} {gid} {mode:o} 0")
-        escaped = re.escape(android_path).replace(r"/", "/")
-        if android_path not in seen:
-            context_lines.append(f"{escaped} u:object_r:system_file:s0")
-            seen.add(android_path)
-    file_contexts.parent.mkdir(parents=True, exist_ok=True)
-    file_contexts.write_text("\n".join(context_lines) + "\n")
-    fs_config.write_text("\n".join(fs_lines) + "\n")
+        for line in content:
+            if line.strip() and line not in lines:
+                lines.append(line)
+    return lines
 
 
-def merge_partitions(partitions: dict[str, Path], work_dir: Path) -> Path:
-    """Merge SAR and OEM extension trees into work/system."""
-    system_source = _pick(partitions, "system")
-    if system_source is None:
-        raise NopsgsiError("No system, system_a, or system_b partition was extracted")
-    root = work_dir / "system"
-    if root.exists():
-        import shutil
-        shutil.rmtree(root)
-    root.mkdir(parents=True)
-    copy_tree(system_source, root)
-
-    for partition, target_name in PARTITION_TARGETS.items():
-        source = _pick(partitions, partition)
-        if source is None:
+def _generated_fs_config(root: Path) -> list[str]:
+    lines = []
+    for path in sorted(root.rglob("*")):
+        relative = "/" + path.relative_to(root).as_posix()
+        try:
+            stat = path.stat(follow_symlinks=False)
+        except OSError:
             continue
-        target = root / target_name
-        _clear_conflicting_link(target)
-        copy_tree(source, target)
-        LOG.info("Merged %s into /%s", partition, target_name)
+        mode = stat.st_mode & 0o7777
+        lines.append(f"{relative} {stat.st_uid} {stat.st_gid} {mode:04o} capabilities=0")
+    return lines or ["/. 0 0 0755 capabilities=0"]
 
-    # A system-as-root source may contain dangling root links for these partitions.
-    for partition in ("product", "system_ext"):
-        target = root / partition
-        if target.is_symlink() and _pick(partitions, partition) is not None:
-            target.unlink()
-            target.mkdir(parents=True, exist_ok=True)
-    for link, target in ((root / "product", "system/product"),
-                         (root / "system_ext", "system/system_ext")):
-        if link.is_symlink() and not link.exists():
-            if not (root / target).exists():
-                link.unlink()
 
-    metadata_root = work_dir / "metadata"
-    generate_metadata(root, metadata_root / "file_contexts", metadata_root / "fs_config")
-    LOG.info("Merged partition tree: %s", root)
-    return root
+def _write_metadata(root: Path, file_context_lines: list[str], fs_config_lines: list[str]) -> tuple[Path, Path]:
+    file_contexts = root / "file_contexts"
+    fs_config = root / "fs_config"
+    file_contexts.write_text("\n".join(file_context_lines or ["/. u:object_r:system_file:s0"]) + "\n")
+    fs_config.write_text("\n".join(fs_config_lines or _generated_fs_config(root)) + "\n")
+    selinux_dir = root / "system" / "etc" / "selinux"
+    if selinux_dir.is_dir():
+        (selinux_dir / "file_contexts").write_text(file_contexts.read_text())
+    return file_contexts, fs_config
+
+
+def merge_partitions(
+    extracted_root: str | os.PathLike[str],
+    work_dir: str | os.PathLike[str] = "work",
+    output_name: str = "system",
+) -> MergeResult:
+    source_root = Path(extracted_root).expanduser().resolve()
+    if not source_root.is_dir():
+        raise MergeError(f"extracted directory does not exist: {source_root}")
+    output_root = Path(work_dir).expanduser() / output_name
+    output_root.mkdir(parents=True, exist_ok=True)
+    found = _partition_sources(source_root)
+    if not found and (source_root / "system").is_dir():
+        found["system"] = [source_root / "system"]
+    if not found and (source_root / "etc").is_dir():
+        found["system"] = [source_root]
+    groups = {
+        "system": ["system_a", "system_b", "system"],
+        "product": ["product_a", "product_b", "product"],
+        "system_ext": ["system_ext_a", "system_ext_b", "system_ext"],
+        "mi_ext": ["mi_ext_a", "mi_ext_b", "mi_ext"],
+        "my_product": ["my_product_a", "my_product_b", "my_product"],
+        "tr_product": ["tr_product_a", "tr_product_b", "tr_product"],
+    }
+    selected: dict[str, list[Path]] = {}
+    for target, names in groups.items():
+        sources = _select_sources(found, names)
+        if sources:
+            selected[target] = sources
+            destination = output_root / target
+            for index, source in enumerate(sources):
+                _copy_entry(source, destination, overwrite=index == 0)
+
+    context_lines: list[str] = []
+    fs_lines: list[str] = []
+    for sources in selected.values():
+        for source in sources:
+            context_lines.extend(
+                _read_metadata(
+                    source,
+                    (
+                        "file_contexts",
+                        "etc/selinux/file_contexts",
+                        "etc/selinux/plat_file_contexts",
+                    ),
+                )
+            )
+            fs_lines.extend(_read_metadata(source, ("fs_config", "etc/fs_config", "config/fs_config")))
+    context_lines = list(dict.fromkeys(context_lines))
+    fs_lines = list(dict.fromkeys(fs_lines))
+    file_contexts, fs_config = _write_metadata(output_root, context_lines, fs_lines)
+    return MergeResult(output_root, selected, file_contexts, fs_config)
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Merge extracted Android partitions")
+    parser.add_argument("extracted")
+    parser.add_argument("--work-dir", default="work")
+    args = parser.parse_args(argv)
+    try:
+        result = merge_partitions(args.extracted, args.work_dir)
+    except MergeError as exc:
+        parser.error(str(exc))
+    for name, sources in result.sources.items():
+        print(f"{name}: {', '.join(str(path) for path in sources)}")
+    print(result.root)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
