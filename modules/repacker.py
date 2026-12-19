@@ -5,12 +5,13 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-import shutil
 import struct
 import subprocess
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+
+from tools.bin_helper import get_tool
 
 
 class RepackError(RuntimeError):
@@ -34,7 +35,7 @@ def _run(command: list[str]) -> subprocess.CompletedProcess:
 
 
 def _require(tool: str) -> str:
-    path = shutil.which(tool)
+    path = get_tool(tool)
     if not path:
         raise RepackError(f"required command is missing: {tool}")
     return path
@@ -106,20 +107,20 @@ def _ext4_size(root: Path) -> int:
 
 
 def _make_ext4(root: Path, image: Path) -> None:
-    _require("mkfs.ext4")
+    mkfs_ext4 = _require("mkfs.ext4")
     with image.open("wb") as stream:
         stream.truncate(_ext4_size(root))
-    result = _run(["mkfs.ext4", "-q", "-F", "-L", "system", "-d", str(root), str(image)])
+    result = _run([mkfs_ext4, "-q", "-F", "-L", "system", "-d", str(root), str(image)])
     if result.returncode:
         raise RepackError(f"mkfs.ext4 failed: {result.stderr.strip()}")
 
 
 def _make_erofs(root: Path, image: Path, compress_level: int) -> None:
-    _require("mkfs.erofs")
+    mkfs_erofs = _require("mkfs.erofs")
     commands = [
-        ["mkfs.erofs", f"-zlz4hc,level={compress_level}", str(image), str(root)],
-        ["mkfs.erofs", "-z", "lz4hc", str(image), str(root)],
-        ["mkfs.erofs", str(image), str(root)],
+        [mkfs_erofs, f"-zlz4hc,level={compress_level}", str(image), str(root)],
+        [mkfs_erofs, "-z", "lz4hc", str(image), str(root)],
+        [mkfs_erofs, str(image), str(root)],
     ]
     for command in commands:
         result = _run(command)
@@ -229,7 +230,10 @@ def repack_system(
     final_image = image
     if sparse:
         sparse_path = destination / f"{image.stem}.sparse.img"
-        _sparse_image(image, sparse_path)
+        img2simg = get_tool("img2simg")
+        result = _run([img2simg, str(image), str(sparse_path)]) if img2simg else None
+        if result is None or result.returncode:
+            _sparse_image(image, sparse_path)
         image.unlink()
         sparse_path.replace(image)
     digest = _sha256(image)
