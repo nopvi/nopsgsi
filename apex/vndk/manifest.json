@@ -1,4 +1,35 @@
 {
   "format": 1,
-  "files": []
+  "files": [
+    {
+      "filename": "com.android.vndk.v29.apex",
+      "size": 103608320,
+      "sha256": "50d3cc217ba111b0af2d7515e7d4ca03030bb62df40a69376d15756c310917ac"
+    },
+    {
+      "filename": "com.android.vndk.v30.apex",
+      "size": 114745344,
+      "sha256": "a87357f89a3797b72d0f06f3dc67a7b3dc162a724c9826781094c92338023137"
+    },
+    {
+      "filename": "com.android.vndk.v31.apex",
+      "size": 41889792,
+      "sha256": "6e1888dfc36755e0485e2262225ff5b6c6cc4ee30a4d22b5ba940ba501324e18"
+    },
+    {
+      "filename": "com.android.vndk.v32.apex",
+      "size": 41992192,
+      "sha256": "cedb1a1fe22449fc9fdd15b046e6804ef4260ae3983730939664604d74cdd5a4"
+    },
+    {
+      "filename": "com.android.vndk.v33.apex",
+      "size": 47636480,
+      "sha256": "a4f5429aa80b1e1adc1e432a199d1c5926adb54140b4e5297c6730285ab4adba"
+    },
+    {
+      "filename": "com.android.vndk.v34.apex",
+      "size": 42299392,
+      "sha256": "004a6ee20ed20ec299bc4843f71c43b3a88de60a034cbe86f2eec0fa14b9952e"
+    }
+  ]
 }
