@@ -1,7 +1,10 @@
+"""Unpack firmware containers and Android partition images."""
+
 from __future__ import annotations
 
 import bz2
-import logging
+import binascii
+import io
 import lzma
 import os
 import re
@@ -11,713 +14,639 @@ import subprocess
 import tarfile
 import tempfile
 import zipfile
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterator
-
-from .common import NopsgsiError, copy_tree, require_tool, run
-
-LOG = logging.getLogger("nopsgsi.extractor")
-PARTITIONS = {
-    "system", "system_a", "system_b", "product", "product_a", "product_b",
-    "system_ext", "system_ext_a", "system_ext_b", "vendor", "vendor_a",
-    "vendor_b", "odm", "odm_a", "odm_b", "my_product", "my_region",
-    "my_product_a", "my_product_b", "my_region_a", "my_region_b", "mi_ext",
-    "mi_ext_a", "mi_ext_b", "tr_product", "tr_product_a", "tr_product_b",
-    "tr_mi", "tr_mi_a", "tr_mi_b", "tr_region", "tr_region_a", "tr_region_b",
-}
-MAX_PROTO_BYTES = 256 * 1024 * 1024
 
 
-def detect_format(path: Path) -> str:
-    name = path.name.lower()
-    with path.open("rb") as stream:
-        head = stream.read(4096)
-        if head.startswith(b"PK\x03\x04"):
-            return "zip"
-        if head.startswith(b"ustar") or name.endswith((".tar", ".tar.md5")):
-            return "tar"
-        if head.startswith(b"CrAU"):
-            return "payload"
-        if head.startswith(b"SPRD") or name.endswith(".pac"):
-            return "pac"
-        if name.endswith(".ofp"):
-            return "ofp"
-        if name.endswith(".ozip"):
-            return "ozip"
-        if len(head) >= 4 and head[:4] == b"\x3a\xff\x26\xed":
-            return "sparse"
-        if len(head) >= 1082:
-            if head[1080:1082] == b"\x53\xef":
-                return "ext4"
-            if head[1024:1028] == b"\xe2\xe1\xf5\xe0":
-                return "erofs"
-        if name.endswith((".img", ".bin")):
-            return "image"
-        if name.endswith((".lz4", ".br", ".xz")):
-            return "compressed"
-    return "unknown"
+class ExtractionError(RuntimeError):
+    pass
 
 
-def _safe_member(root: Path, name: str) -> Path:
-    target = (root / name).resolve()
+@dataclass
+class ExtractionResult:
+    root: Path
+    partitions: dict[str, Path] = field(default_factory=dict)
+    source: Path | None = None
+
+
+def _run(command: list[str], *, input_data: bytes | None = None) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(command, input=input_data, capture_output=True, check=False)
+    except OSError as exc:
+        return subprocess.CompletedProcess(command, 127, b"", str(exc).encode())
+
+
+def _require(tool: str) -> str:
+    path = shutil.which(tool)
+    if not path:
+        raise ExtractionError(f"required command is missing: {tool}")
+    return path
+
+
+def _magic(path: Path, size: int = 8) -> bytes:
+    try:
+        with path.open("rb") as stream:
+            return stream.read(size)
+    except OSError:
+        return b""
+
+
+def _safe_member_path(root: Path, member: str) -> Path:
+    target = (root / member).resolve()
     if target != root.resolve() and root.resolve() not in target.parents:
-        raise NopsgsiError(f"Unsafe archive path: {name}")
+        raise ExtractionError(f"archive member escapes extraction directory: {member}")
     return target
 
 
-def extract_zip(path: Path, destination: Path) -> None:
-    destination.mkdir(parents=True, exist_ok=True)
+def _safe_extract_zip(path: Path, destination: Path) -> None:
     with zipfile.ZipFile(path) as archive:
-        for item in archive.infolist():
-            target = _safe_member(destination, item.filename)
-            mode = (item.external_attr >> 16) & 0xffff
-            if item.is_dir():
+        for info in archive.infolist():
+            target = _safe_member_path(destination, info.filename)
+            if info.is_dir():
                 target.mkdir(parents=True, exist_ok=True)
-            elif mode and (mode & 0o170000) == 0o120000:
-                link = archive.read(item).decode("utf-8", "surrogateescape")
-                if Path(link).is_absolute() or ".." in Path(link).parts:
-                    raise NopsgsiError(f"Unsafe ZIP link: {item.filename} -> {link}")
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.unlink(missing_ok=True)
-                os.symlink(link, target)
-            else:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with archive.open(item) as source, target.open("wb") as output:
-                    shutil.copyfileobj(source, output)
-                if mode:
-                    target.chmod(mode & 0o777)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(info) as source, target.open("wb") as output:
+                shutil.copyfileobj(source, output, 1024 * 1024)
 
 
-def extract_tar(path: Path, destination: Path) -> None:
-    destination.mkdir(parents=True, exist_ok=True)
+def _safe_extract_tar(path: Path, destination: Path) -> None:
     with tarfile.open(path, "r:*") as archive:
-        for item in archive.getmembers():
-            _safe_member(destination, item.name)
-            if item.issym() or item.islnk():
-                link = Path(item.linkname)
-                if link.is_absolute() or ".." in link.parts:
-                    raise NopsgsiError(f"Unsafe tar link: {item.name} -> {item.linkname}")
-                raise NopsgsiError(f"Refusing archive link in firmware tar: {item.name}")
-            if not (item.isdir() or item.isfile()):
-                continue
-            target = _safe_member(destination, item.name)
-            if item.isdir():
+        for member in archive.getmembers():
+            target = _safe_member_path(destination, member.name)
+            if member.isdir():
                 target.mkdir(parents=True, exist_ok=True)
-            else:
+            elif member.issym() or member.islnk():
                 target.parent.mkdir(parents=True, exist_ok=True)
-                source = archive.extractfile(item)
-                if source is None:
-                    continue
-                with source, target.open("wb") as output:
-                    shutil.copyfileobj(source, output)
-                target.chmod(item.mode & 0o777)
+                link = member.linkname
+                if target.exists() or target.is_symlink():
+                    target.unlink()
+                target.symlink_to(link)
+            elif member.isfile():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                source = archive.extractfile(member)
+                if source is not None:
+                    with source, target.open("wb") as output:
+                        shutil.copyfileobj(source, output, 1024 * 1024)
+                    try:
+                        os.chmod(target, member.mode & 0o7777)
+                    except OSError:
+                        pass
 
 
-def _protobuf_fields(data: bytes) -> Iterator[tuple[int, int, int | bytes]]:
-    """Read protobuf wire fields without generated bindings."""
-    pos = 0
-
-    def varint(offset: int) -> tuple[int, int]:
-        value = shift = 0
-        while offset < len(data) and shift < 70:
-            byte = data[offset]
-            offset += 1
-            value |= (byte & 0x7f) << shift
-            if byte < 0x80:
-                return value, offset
-            shift += 7
-        raise NopsgsiError("Malformed protobuf varint")
-
-    while pos < len(data):
-        key, pos = varint(pos)
-        number, wire = key >> 3, key & 7
-        if not number:
-            raise NopsgsiError("Invalid protobuf field number")
-        if wire == 0:
-            value, pos = varint(pos)
-        elif wire == 1:
-            if pos + 8 > len(data):
-                raise NopsgsiError("Truncated protobuf fixed64")
-            value, pos = data[pos:pos + 8], pos + 8
-        elif wire == 2:
-            size, pos = varint(pos)
-            if size > MAX_PROTO_BYTES or pos + size > len(data):
-                raise NopsgsiError("Invalid protobuf length")
-            value, pos = data[pos:pos + size], pos + size
-        elif wire == 5:
-            if pos + 4 > len(data):
-                raise NopsgsiError("Truncated protobuf fixed32")
-            value, pos = data[pos:pos + 4], pos + 4
-        else:
-            raise NopsgsiError(f"Unsupported protobuf wire type {wire}")
-        yield number, wire, value
+def _is_sparse(path: Path) -> bool:
+    try:
+        with path.open("rb") as stream:
+            return stream.read(4) == b"\x3a\xff\x26\xed"
+    except OSError:
+        return False
 
 
-def _extent(data: bytes) -> tuple[int, int]:
-    fields = {n: v for n, w, v in _protobuf_fields(data) if w == 0}
-    return int(fields.get(1, 0)), int(fields.get(2, 0))
+def _is_ext4(path: Path) -> bool:
+    try:
+        with path.open("rb") as stream:
+            stream.seek(0x438)
+            return stream.read(2) == b"\x53\xef"
+    except OSError:
+        return False
 
 
-def _operation(data: bytes) -> dict:
-    result: dict = {"src": [], "dst": []}
-    for number, wire, value in _protobuf_fields(data):
-        if number == 1 and wire == 0:
-            result["type"] = int(value)
-        elif number == 4 and wire == 2:
-            result["dst"].append(_extent(value))
-        elif number == 6 and wire == 0:
-            result["offset"] = int(value)
-        elif number == 7 and wire == 0:
-            result["length"] = int(value)
-    return result
+def _is_erofs(path: Path) -> bool:
+    try:
+        with path.open("rb") as stream:
+            stream.seek(1024)
+            return stream.read(4) == b"\xe2\xe1\xf5\xe0"
+    except OSError:
+        return False
 
 
-def _partition(data: bytes) -> dict:
-    result: dict = {"name": "", "operations": [], "size": 0}
-    for number, wire, value in _protobuf_fields(data):
-        if number == 1 and wire == 2:
-            result["name"] = value.decode("utf-8", "replace")
-        elif number == 2 and wire == 2:
-            result["operations"].append(_operation(value))
-        elif number == 4 and wire == 2:
-            for field, field_wire, field_value in _protobuf_fields(value):
-                if field == 1 and field_wire == 0:
-                    result["size"] = int(field_value)
-    return result
+def _unsparse_native(source: Path, destination: Path) -> None:
+    with source.open("rb") as stream:
+        header = stream.read(28)
+        if len(header) != 28:
+            raise ExtractionError(f"invalid sparse image: {source}")
+        magic, major, minor, file_header, chunk_header, block_size, total_blocks, total_chunks, _ = struct.unpack(
+            "<IHHHHIIII", header
+        )
+        if magic != 0xED26FF3A or major != 1 or file_header < 28 or chunk_header < 12:
+            raise ExtractionError(f"unsupported sparse image header: {source}")
+        if file_header > 28:
+            stream.seek(file_header - 28, io.SEEK_CUR)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with destination.open("wb") as output:
+            for _ in range(total_chunks):
+                chunk = stream.read(chunk_header)
+                if len(chunk) < 12:
+                    raise ExtractionError(f"truncated sparse image: {source}")
+                chunk_type, _, chunk_blocks, total_size = struct.unpack("<HHII", chunk[:12])
+                size = chunk_blocks * block_size
+                if chunk_type == 0xCAC1:
+                    data = stream.read(size)
+                    if len(data) != size:
+                        raise ExtractionError(f"truncated raw sparse chunk: {source}")
+                    output.write(data)
+                elif chunk_type == 0xCAC2:
+                    fill = stream.read(4)
+                    if len(fill) != 4:
+                        raise ExtractionError(f"truncated fill sparse chunk: {source}")
+                    output.write(fill * (size // 4))
+                elif chunk_type in {0xCAC3, 0xCAC4}:
+                    output.seek(size, io.SEEK_CUR)
+                    if chunk_type == 0xCAC4:
+                        stream.read(4)
+                else:
+                    raise ExtractionError(f"unknown sparse chunk type 0x{chunk_type:04x}")
+                if total_size < chunk_header:
+                    raise ExtractionError(f"invalid sparse chunk size in {source}")
 
 
-def _write_chunks_to_extents(chunks, target, extents, block_size: int, label: str) -> None:
-    extent_index = 0
-    remaining = 0
-    for chunk in chunks:
-        view = memoryview(chunk)
-        offset = 0
-        while offset < len(view):
-            if remaining == 0:
-                if extent_index >= len(extents):
-                    raise NopsgsiError(f"Payload operation exceeds output extents in {label}")
-                start, count = extents[extent_index]
-                target.seek(start * block_size)
-                remaining = count * block_size
-                extent_index += 1
-            count = min(remaining, len(view) - offset)
-            target.write(view[offset:offset + count])
-            offset += count
-            remaining -= count
-    if remaining or extent_index < len(extents):
-        raise NopsgsiError(f"Payload output length mismatch in {label}")
+def _raw_image(path: Path, work_dir: Path) -> Path:
+    if not _is_sparse(path):
+        return path
+    destination = work_dir / f"{path.stem}.raw.img"
+    if shutil.which("simg2img"):
+        result = _run(["simg2img", str(path), str(destination)])
+        if result.returncode == 0 and destination.exists():
+            return destination
+    _unsparse_native(path, destination)
+    return destination
 
 
-def _payload_range(source, offset: int, length: int, chunk_size: int = 1024 * 1024):
-    source.seek(offset)
-    remaining = length
-    while remaining:
-        chunk = source.read(min(chunk_size, remaining))
-        if not chunk:
-            raise NopsgsiError("Truncated payload operation data")
-        remaining -= len(chunk)
-        yield chunk
+def _partition_name(path: Path) -> str:
+    name = path.name
+    for suffix in (".new.dat.br", ".new.dat", ".transfer.list", ".img", ".bin"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+    return name.removesuffix(".tar").removesuffix(".md5") or "system"
 
 
-def _write_payload_operation(source, target, offset: int, length: int,
-                              operation_type: int, extents: list[tuple[int, int]],
-                              block_size: int, label: str) -> None:
-    if operation_type == 0:
-        _write_chunks_to_extents(_payload_range(source, offset, length), target,
-                                 extents, block_size, label)
-        return
-    if operation_type in (1, 8):
-        source.seek(offset)
-        remaining = length
-        decoder = bz2.BZ2Decompressor() if operation_type == 1 else lzma.LZMADecompressor(format=lzma.FORMAT_AUTO)
-
-        def decoded():
-            nonlocal remaining
-            while remaining:
-                compressed = source.read(min(1024 * 1024, remaining))
-                if not compressed:
-                    raise NopsgsiError("Truncated compressed payload operation")
-                remaining -= len(compressed)
-                output = decoder.decompress(compressed)
-                if output:
-                    yield output
-            if not decoder.eof:
-                raise NopsgsiError("Incomplete compressed payload operation")
-
-        _write_chunks_to_extents(decoded(), target, extents, block_size, label)
-        return
-    if operation_type in (11, 12):
-        with tempfile.TemporaryFile() as compressed, tempfile.TemporaryFile() as errors:
-            for chunk in _payload_range(source, offset, length):
-                compressed.write(chunk)
-            compressed.seek(0)
-            process = subprocess.Popen([require_tool("zstd"), "-q", "-d", "-c"],
-                                       stdin=compressed, stdout=subprocess.PIPE,
-                                       stderr=errors)
-            try:
-                _write_chunks_to_extents(iter(lambda: process.stdout.read(1024 * 1024), b""),
-                                         target, extents, block_size, label)
-            except Exception:
-                process.kill()
-                process.wait()
-                raise
-            if process.wait():
-                errors.seek(0)
-                raise NopsgsiError(f"zstd payload operation failed: {errors.read().decode(errors='replace')}")
-        return
-    raise NopsgsiError(f"Payload operation {operation_type} needs source-image data")
+def _extract_ext4(path: Path, destination: Path) -> None:
+    destination.mkdir(parents=True, exist_ok=True)
+    result = _run(["debugfs", "-R", f"rdump / {destination}", str(path)])
+    if result.returncode:
+        raise ExtractionError(
+            f"debugfs could not extract {path}: {result.stderr.decode('utf-8', 'replace').strip()}"
+        )
 
 
-def extract_payload(path: Path, destination: Path) -> list[Path]:
-    with path.open("rb") as source:
-        header = source.read(20)
-        if len(header) < 12 or header[:4] != b"CrAU":
-            raise NopsgsiError("Invalid payload.bin header")
-        version, manifest_size = struct.unpack(">QQ", header[4:20])
-        pos = 20
-        metadata_signature_size = 0
-        if version >= 2:
-            extra = source.read(4)
-            if len(extra) != 4:
-                raise NopsgsiError("Truncated payload metadata signature size")
-            metadata_signature_size = struct.unpack(">I", extra)[0]
-            pos += 4
-        if manifest_size > MAX_PROTO_BYTES:
-            raise NopsgsiError("Payload manifest exceeds safety limit")
-        manifest_data = source.read(manifest_size)
-        if len(manifest_data) != manifest_size:
-            raise NopsgsiError("Truncated payload manifest")
-        data_start = pos + manifest_size + metadata_signature_size
-        manifest_fields = list(_protobuf_fields(manifest_data))
-        block_size = next((int(value) for number, wire, value in manifest_fields
-                           if number == 3 and wire == 0), 4096)
-        partitions = [_partition(value) for number, wire, value in manifest_fields
-                      if number == 13 and wire == 2]
-        if not partitions:
-            raise NopsgsiError("No partition entries found in payload manifest")
-        if not 512 <= block_size <= 1024 * 1024:
-            raise NopsgsiError(f"Invalid payload block size: {block_size}")
-        destination.mkdir(parents=True, exist_ok=True)
-        output = []
-        for part in partitions:
-            name = re.sub(r"[^A-Za-z0-9_.-]", "_", part["name"])
-            if name not in PARTITIONS:
-                LOG.info("Skipping payload partition %s", name)
-                continue
-            image = destination / f"{name}.img"
-            max_end = 0
-            for op in part["operations"]:
-                for start, count in op["dst"]:
-                    max_end = max(max_end, start + count)
-            size = max(int(part["size"]), max_end * block_size)
-            if not size:
-                continue
-            with image.open("wb") as target:
-                target.truncate(size)
-                for op in part["operations"]:
-                    op_type = op.get("type", -1)
-                    if op_type in (6, 7):
-                        continue
-                    if op_type not in (0, 1, 8, 11, 12):
-                        raise NopsgsiError(f"Payload operation {op_type} requires source-image data in {name}")
-                    _write_payload_operation(source, target,
-                                             data_start + op.get("offset", 0),
-                                             op.get("length", 0), op_type,
-                                             op["dst"], block_size, name)
-            output.append(image)
-        return output
+def _extract_erofs(path: Path, destination: Path) -> None:
+    _require("fsck.erofs")
+    destination.mkdir(parents=True, exist_ok=True)
+    result = _run(["fsck.erofs", f"--extract={destination}", str(path)])
+    if result.returncode:
+        raise ExtractionError(
+            f"fsck.erofs could not extract {path}: {result.stderr.decode('utf-8', 'replace').strip()}"
+        )
 
 
-def extract_new_dat(directory: Path) -> list[Path]:
-    outputs = []
-    for transfer in directory.rglob("*.transfer.list"):
-        base = transfer.name.removesuffix(".transfer.list")
-        compressed = transfer.with_name(base + ".new.dat.br")
-        new_data = transfer.with_name(base + ".new.dat")
-        generated_new_data = False
-        if compressed.exists():
-            temporary = transfer.with_name(base + ".new.dat")
-            if not temporary.exists():
-                with temporary.open("wb") as target:
-                    result = subprocess.run([require_tool("brotli"), "-d", "-c", compressed],
-                                            stdout=target, stderr=subprocess.PIPE, check=False)
-                if result.returncode:
-                    temporary.unlink(missing_ok=True)
-                    raise NopsgsiError(f"brotli decompression failed for {compressed.name}")
-                generated_new_data = True
-            new_data = temporary
-        if not new_data.exists():
+def _extract_partition(path: Path, partitions_dir: Path, scratch: Path) -> Path:
+    name = _partition_name(path)
+    destination = partitions_dir / name
+    image = _raw_image(path, scratch)
+    if _is_ext4(image):
+        _extract_ext4(image, destination)
+    elif _is_erofs(image):
+        _extract_erofs(image, destination)
+    else:
+        raise ExtractionError(f"unsupported partition image format: {path}")
+    return destination
+
+
+def _parse_pac_entries(data: bytes) -> list[tuple[str, int, int]]:
+    header_sizes = []
+    for offset in (8, 12, 16):
+        if offset + 4 <= len(data):
+            value = struct.unpack_from("<I", data, offset)[0]
+            if 0x20 <= value <= 0x10000:
+                header_sizes.append(value)
+    header_sizes.extend([0x40, 0x80, 0x100])
+    counts = []
+    for offset in (12, 16, 20):
+        if offset + 4 <= len(data):
+            value = struct.unpack_from("<I", data, offset)[0]
+            if 0 < value < 4096:
+                counts.append(value)
+    entries: list[tuple[str, int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for start in header_sizes:
+        if start >= len(data):
             continue
-        lines = transfer.read_text(errors="replace").splitlines()
-        if not lines:
-            raise NopsgsiError(f"Empty transfer list: {transfer}")
-        version = int(lines[0]) if lines[0].isdigit() else 1
-        block_count = int(lines[1]) if len(lines) > 1 and lines[1].isdigit() else 0
-        commands = lines[4 if version >= 2 else 2:]
-        image = transfer.with_name(base + ".img")
-        with image.open("wb") as target:
-            target.truncate(block_count * 4096)
-            with new_data.open("rb") as data_stream:
-                for line in commands:
-                    parts = line.split()
-                    if not parts:
+        for count in counts + [256]:
+            for width in (0x50, 0x58, 0x60, 0x100):
+                if start + width > len(data):
+                    continue
+                found: list[tuple[str, int, int]] = []
+                for index in range(count):
+                    position = start + index * width
+                    if position + width > len(data):
+                        break
+                    raw_name = data[position : position + min(0x40, width)]
+                    raw_name = raw_name.split(b"\0", 1)[0]
+                    try:
+                        name = raw_name.decode("ascii")
+                    except UnicodeDecodeError:
                         continue
-                    if parts[0] in ("zero", "erase", "stash", "free", "log"):
+                    if not name or not re.fullmatch(r"[A-Za-z0-9_.+@-]+", name):
                         continue
-                    if parts[0] != "new":
-                        raise NopsgsiError(f"Transfer-list operation {parts[0]} requires source-image data")
-                    ranges = [int(value) for value in parts[1].split(",")]
-                    ranges = ranges[1:]
-                    for idx in range(0, len(ranges), 2):
-                        start, end = ranges[idx:idx + 2]
-                        length = (end - start) * 4096
-                        chunk = data_stream.read(length)
-                        if len(chunk) != length:
-                            raise NopsgsiError(f"new.dat is truncated for {transfer.name}")
-                        target.seek(start * 4096)
-                        target.write(chunk)
-        outputs.append(image)
-        if generated_new_data:
-            new_data.unlink(missing_ok=True)
-    return outputs
+                    candidates = []
+                    for offset in (0x40, 0x44, 0x48, 0x4C, 0x50, 0x54):
+                        if offset + 8 <= width:
+                            small_offset, small_size = struct.unpack_from("<II", data, position + offset)
+                            candidates.append((small_offset, small_size))
+                        if offset + 16 <= width:
+                            large_offset, large_size = struct.unpack_from("<QQ", data, position + offset)
+                            candidates.append((large_offset, large_size))
+                    for item_offset, item_size in candidates:
+                        if item_size and item_offset < len(data) and item_size <= len(data) - item_offset:
+                            found.append((name, item_offset, item_size))
+                            break
+                if len(found) >= 2:
+                    for item in found:
+                        key = (item[1], item[2])
+                        if key not in seen:
+                            seen.add(key)
+                            entries.append(item)
+                    if entries:
+                        return entries
+    return entries
 
 
-def parse_pac(path: Path, output_dir: Path) -> list[Path]:
-    """Parse the common SPRD PAC table layout, with bounds checks on every record."""
-    size = path.stat().st_size
-    with path.open("rb") as stream:
-        header = stream.read(4096)
-        if not header.startswith(b"SPRD"):
-            raise NopsgsiError("Unisoc PAC header signature is not SPRD")
-        candidates = []
-        for offset in range(4, min(len(header) - 8, 512), 4):
-            count, table_offset = struct.unpack_from("<II", header, offset)
-            if 0 < count < 4096 and 16 <= table_offset < size:
-                candidates.append((count, table_offset))
-        if not candidates:
-            raise NopsgsiError("PAC table layout is not recognized; supply an unpacked partition image")
-        output_dir.mkdir(parents=True, exist_ok=True)
-        extracted = []
-        # PAC partition records are variable-length UTF-16LE names followed by file ranges.
-        for count, table_offset in candidates:
-            found = []
-            stream.seek(table_offset)
-            for _ in range(count):
-                record = stream.read(512)
-                if len(record) < 32:
-                    break
-                name_match = re.search(rb"(?:[A-Za-z0-9_./-]\x00){1,63}", record)
-                if not name_match:
-                    break
-                name = name_match.group(0).decode("utf-16le", "ignore").rstrip("\x00")
-                values = [struct.unpack_from("<Q", record, i)[0]
-                          for i in range(0, len(record) - 7, 4)]
-                ranges = [(start, length) for start in values for length in values
-                          if start > table_offset and length > 0 and start + length <= size]
-                if not ranges:
-                    break
-                start, length = min(ranges, key=lambda pair: abs(pair[1] - (size // max(count, 1))))
-                target = output_dir / (Path(name).name + ".img")
-                stream.seek(start)
-                with target.open("wb") as out:
-                    shutil.copyfileobj(_LimitedReader(stream, length), out)
-                found.append(target)
-                stream.seek(table_offset + (len(found) * 512))
-            if found:
-                extracted.extend(found)
-                break
-        if not extracted:
-            raise NopsgsiError("PAC was recognized but no bounded partition records could be decoded")
-        return extracted
+def _extract_pac(path: Path, destination: Path) -> list[Path]:
+    data = path.read_bytes()
+    entries = _parse_pac_entries(data)
+    output: list[Path] = []
+    if not entries:
+        for match in re.finditer(b"(?:ANDROID!|\x3a\xff\x26\xed)", data):
+            start = match.start()
+            name = destination / f"pac_{start:x}.img"
+            name.parent.mkdir(parents=True, exist_ok=True)
+            name.write_bytes(data[start:])
+            output.append(name)
+        if not output:
+            raise ExtractionError(f"could not locate PAC payload entries in {path}")
+        return output
+    destination.mkdir(parents=True, exist_ok=True)
+    for name, start, size in entries:
+        output_path = destination / _safe_filename(name)
+        output_path.write_bytes(data[start : start + size])
+        output.append(output_path)
+    return output
 
 
-class _LimitedReader:
-    def __init__(self, stream, remaining):
-        self.stream, self.remaining = stream, remaining
+def _safe_filename(value: str) -> str:
+    value = re.sub(r"[^A-Za-z0-9._+-]+", "_", value)
+    return value or "partition.img"
 
-    def read(self, size=-1):
-        if self.remaining <= 0:
-            return b""
-        size = self.remaining if size < 0 else min(size, self.remaining)
-        data = self.stream.read(size)
-        self.remaining -= len(data)
+
+def _fields(data: bytes):
+    position = 0
+    while position < len(data):
+        key, position = _varint(data, position)
+        number, wire_type = key >> 3, key & 7
+        if wire_type == 0:
+            value, position = _varint(data, position)
+        elif wire_type == 1:
+            value = data[position : position + 8]
+            position += 8
+        elif wire_type == 2:
+            length, position = _varint(data, position)
+            value = data[position : position + length]
+            position += length
+        elif wire_type == 5:
+            value = data[position : position + 4]
+            position += 4
+        else:
+            break
+        yield number, wire_type, value
+
+
+def _varint(data: bytes, position: int) -> tuple[int, int]:
+    value = 0
+    shift = 0
+    while position < len(data):
+        byte = data[position]
+        position += 1
+        value |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            return value, position
+        shift += 7
+        if shift > 63:
+            break
+    raise ExtractionError("invalid protobuf varint in payload.bin")
+
+
+def _field_values(data: bytes, number: int, wire_type: int | None = None) -> list[object]:
+    return [value for field, wire, value in _fields(data) if field == number and (wire_type is None or wire == wire_type)]
+
+
+def _parse_extent(data: bytes) -> tuple[int, int]:
+    start = _field_values(data, 1, 0)
+    blocks = _field_values(data, 2, 0)
+    return int(start[0]) if start else 0, int(blocks[0]) if blocks else 0
+
+
+def _parse_info(data: bytes) -> tuple[int, list[tuple[int, int]]]:
+    sizes = _field_values(data, 1, 0)
+    extents = [_parse_extent(value) for value in _field_values(data, 3, 2)]
+    return (int(sizes[0]) if sizes else 0), extents
+
+
+def _decompress_operation(data: bytes, operation_type: int) -> bytes:
+    if operation_type == 0:
         return data
+    if operation_type == 1:
+        return bz2.decompress(data)
+    if operation_type == 8:
+        return lzma.decompress(data)
+    if operation_type in {9, 10}:
+        tool = "zstd" if operation_type == 9 else "brotli"
+        _require(tool)
+        command = [tool, "-d", "-c"] if tool == "zstd" else [tool, "-d", "-c"]
+        result = _run(command, input_data=data)
+        if result.returncode:
+            raise ExtractionError(f"{tool} could not decompress a payload operation")
+        return result.stdout
+    raise ExtractionError(f"payload operation type {operation_type} needs the original partition")
+
+
+def _write_extents(stream, extents: list[tuple[int, int]], data: bytes, block_size: int) -> None:
+    position = 0
+    for start, blocks in extents:
+        length = blocks * block_size
+        chunk = data[position : position + length]
+        if len(chunk) < length:
+            raise ExtractionError("payload operation is shorter than its destination extents")
+        stream.seek(start * block_size)
+        stream.write(chunk)
+        position += length
+
+
+def _extract_payload(path: Path, partitions_dir: Path) -> list[Path]:
+    with path.open("rb") as stream:
+        header = stream.read(24)
+        if len(header) != 24 or header[:4] != b"CrAU":
+            raise ExtractionError(f"invalid payload.bin header: {path}")
+        _, version, manifest_size, metadata_signature_size = struct.unpack(">4sQQI", header)
+        manifest = stream.read(manifest_size)
+        stream.seek(metadata_signature_size, io.SEEK_CUR)
+        data_offset = stream.tell()
+        payload = path.read_bytes()
+    block_size_values = []
+    partitions = []
+    for field, wire, value in _fields(manifest):
+        if field == 3 and wire == 0:
+            block_size_values.append(int(value))
+        if field == 13 and wire == 2:
+            partitions.append(value)
+    block_size = block_size_values[0] if block_size_values else 4096
+    output: list[Path] = []
+    for partition in partitions:
+        names = _field_values(partition, 1, 2)
+        if not names:
+            continue
+        name = names[0].decode("utf-8", "replace")
+        info_values = _field_values(partition, 3, 2)
+        info = info_values[0] if info_values else b""
+        size, _ = _parse_info(info)
+        operations = _field_values(partition, 4, 2)
+        parsed_operations = []
+        max_end = 0
+        for operation in operations:
+            types = _field_values(operation, 1, 0)
+            offsets = _field_values(operation, 2, 0)
+            lengths = _field_values(operation, 3, 0)
+            destinations = [_parse_extent(item) for item in _field_values(operation, 5, 2)]
+            operation_type = int(types[0]) if types else 0
+            data_start = int(offsets[0]) if offsets else 0
+            data_length = int(lengths[0]) if lengths else 0
+            for start, blocks in destinations:
+                max_end = max(max_end, (start + blocks) * block_size)
+            parsed_operations.append((operation_type, data_start, data_length, destinations))
+        size = max(size, max_end)
+        destination = partitions_dir / f"{_safe_filename(name)}.img"
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with destination.open("wb") as output_file:
+            output_file.truncate(size)
+            for operation_type, data_start, data_length, destinations in parsed_operations:
+                if operation_type in {6, 7}:
+                    continue
+                operation_data = payload[data_offset + data_start : data_offset + data_start + data_length]
+                unpacked = _decompress_operation(operation_data, operation_type)
+                _write_extents(output_file, destinations, unpacked, block_size)
+        output.append(destination)
+    if not output:
+        raise ExtractionError(f"payload.bin contains no partition updates: {path}")
+    return output
+
+
+def _ranges(value: str) -> list[tuple[int, int]]:
+    result = []
+    for item in value.split(","):
+        if not item:
+            continue
+        start, end = item.split("-", 1)
+        result.append((int(start), int(end)))
+    return result
+
+
+def _brotli_file(source: Path, destination: Path) -> None:
+    if shutil.which("brotli"):
+        result = _run(["brotli", "-d", "-c", str(source)])
+        if result.returncode == 0:
+            destination.write_bytes(result.stdout)
+            return
+    raise ExtractionError("brotli is required for .new.dat.br files")
+
+
+def _extract_new_dat(data_path: Path, transfer_path: Path, partitions_dir: Path) -> Path:
+    lines = transfer_path.read_text(errors="replace").splitlines()
+    if len(lines) < 2:
+        raise ExtractionError(f"invalid transfer list: {transfer_path}")
+    total_blocks = int(lines[1].strip())
+    destination = partitions_dir / f"{_safe_filename(_partition_name(data_path))}.img"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with data_path.open("rb") as data, destination.open("wb") as output:
+        output.truncate(total_blocks * 4096)
+        for line in lines[4:]:
+            if not line:
+                continue
+            operation, _, ranges = line.partition(" ")
+            if operation not in {"new", "zero", "erase"}:
+                continue
+            blocks = _ranges(ranges)
+            if operation == "new":
+                for start, end in blocks:
+                    length = (end - start) * 4096
+                    chunk = data.read(length)
+                    if len(chunk) != length:
+                        raise ExtractionError(f"new.dat is shorter than transfer list: {data_path}")
+                    output.seek(start * 4096)
+                    output.write(chunk)
+    return destination
+
+
+def _strip_md5_tar(path: Path, scratch: Path) -> Path:
+    if not path.name.lower().endswith(".tar.md5"):
+        return path
+    data = path.read_bytes()
+    while data and data[-1] in b"\r\n \t":
+        data = data[:-1]
+    match = re.search(rb"[0-9a-fA-F]{32}$", data)
+    if match:
+        data = data[: match.start()]
+    destination = scratch / path.name[:-4]
+    destination.write_bytes(data)
+    return destination
 
 
 def _extract_7z(path: Path, destination: Path) -> None:
-    binary = shutil.which("7z") or shutil.which("7zz")
-    if not binary:
-        raise NopsgsiError("Required system tool not found: 7z (or 7zz)")
+    _require("7z")
     destination.mkdir(parents=True, exist_ok=True)
-    listing = run([binary, "l", "-slt", path], capture=True)
-    for line in listing.stdout.splitlines():
-        if line.startswith("Path = "):
-            member = line[7:]
-            if member != path.name:
-                _safe_member(destination, member)
-    run([binary, "x", "-y", f"-o{destination}", path])
-
-
-def _decrypt_oem(path: Path, destination: Path, prefix: str) -> Path | None:
-    key = os.environ.get(f"NOPSGSI_{prefix}_AES_KEY")
-    if not key:
-        return None
-    iv = os.environ.get(f"NOPSGSI_{prefix}_AES_IV", "")
-    cipher = os.environ.get(f"NOPSGSI_{prefix}_AES_CIPHER", "aes-128-cbc").lower()
-    skip = os.environ.get(f"NOPSGSI_{prefix}_AES_SKIP", "0")
-    if not re.fullmatch(r"aes-(?:128|192|256)-(?:cbc|ecb|ctr|ofb|cfb)", cipher):
-        raise NopsgsiError(f"Unsupported configured OEM AES cipher: {cipher}")
-    if not re.fullmatch(r"[0-9a-fA-F]+", key) or (iv and not re.fullmatch(r"[0-9a-fA-F]+", iv)):
-        raise NopsgsiError("OEM AES key and IV must be hexadecimal")
-    if not skip.isdigit():
-        raise NopsgsiError("OEM AES skip length must be a nonnegative integer")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    source_path = path
-    if int(skip):
-        source_path = destination.with_suffix(destination.suffix + ".ciphertext")
-        with path.open("rb") as source, source_path.open("wb") as target:
-            source.seek(int(skip))
-            shutil.copyfileobj(source, target)
-    command = [require_tool("openssl"), "enc", "-d", f"-{cipher}", "-K", key,
-               "-in", source_path, "-out", destination]
-    if cipher.endswith("-cbc") or cipher.endswith("-ctr") or cipher.endswith("-ofb") or cipher.endswith("-cfb"):
-        if not iv:
-            source_path.unlink(missing_ok=True) if source_path != path else None
-            raise NopsgsiError("Configured OEM AES mode requires NOPSGSI_*_AES_IV")
-        command.extend(("-iv", iv))
-    result = run(command, check=False, capture=True)
-    if source_path != path:
-        source_path.unlink(missing_ok=True)
+    result = _run(["7z", "x", "-y", f"-o{destination}", str(path)])
     if result.returncode:
-        destination.unlink(missing_ok=True)
-        raise NopsgsiError(f"OpenSSL could not decrypt {path.name}: {result.stderr.strip()}")
-    return destination
+        raise ExtractionError(f"7z could not unpack {path}")
 
 
-def _unpack_decrypted(path: Path, destination: Path) -> list[Path]:
-    kind = detect_format(path)
-    if kind == "zip":
-        extract_zip(path, destination)
-    elif kind in ("ext4", "erofs", "sparse"):
-        return [path]
-    else:
-        _extract_7z(path, destination)
-    return list(destination.rglob("*.img"))
-
-
-def _decompress(path: Path, destination: Path) -> Path:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    name = path.name.lower()
-    if name.endswith(".lz4"):
-        tool, args = "lz4", ["-d", "-f", str(path), str(destination)]
-    elif name.endswith(".xz"):
-        tool, args = "xz", ["-d", "-f", "-c", str(path)]
-    elif name.endswith(".br"):
-        tool, args = "brotli", ["-d", "-c", str(path)]
-    else:
-        raise NopsgsiError(f"Unknown compressed partition: {path}")
-    if tool == "lz4":
-        run([require_tool(tool), *args])
-    else:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        with destination.open("wb") as target:
-            result = subprocess.run([require_tool(tool), *args], stdout=target,
-                                    stderr=subprocess.PIPE, check=False)
-        if result.returncode:
-            raise NopsgsiError(f"{tool} decompression failed for {path}")
-    return destination
-
-
-def extract_partition_image(image: Path, destination: Path) -> Path:
-    destination.mkdir(parents=True, exist_ok=True)
-    fmt = detect_format(image)
-    raw = image
-    if fmt == "sparse":
-        raw = destination / (image.stem + ".raw.img")
-        run([require_tool("simg2img"), image, raw])
-        fmt = detect_format(raw)
-    if fmt == "ext4":
-        require_tool("debugfs")
-        result = run(["debugfs", "-R", f"rdump -p / {destination}", raw], check=False, capture=True)
-        if result.returncode:
-            raise NopsgsiError(f"ext4 extraction failed: {result.stderr.strip()}")
-        return destination
-    if fmt == "erofs":
-        require_tool("fsck.erofs")
-        result = run(["fsck.erofs", f"--extract={destination}", raw], check=False, capture=True)
-        if result.returncode:
-            raise NopsgsiError(f"EROFS extraction failed: {result.stderr.strip()}")
-        return destination
-    raise NopsgsiError(f"Unsupported partition image format {fmt}: {image}")
-
-
-def unpack_super(image: Path, destination: Path) -> list[Path]:
-    destination.mkdir(parents=True, exist_ok=True)
-    if image.is_dir():
-        chunks = sorted(image.glob("super.img_sparsechunk.*"), key=lambda p: int(p.name.rsplit(".", 1)[-1]))
-        if not chunks:
-            raise NopsgsiError(f"No super sparsechunks found in {image}")
-        raw = destination / "super.raw.img"
-        run([require_tool("simg2img"), *chunks, raw])
-        image = raw
-    elif detect_format(image) == "sparse":
-        raw = destination / "super.raw.img"
-        run([require_tool("simg2img"), image, raw])
-        image = raw
-    run([require_tool("lpunpack"), image, destination])
-    found = []
-    for candidate in destination.glob("*.img"):
-        if candidate.stem in PARTITIONS:
-            found.append(candidate)
-    if not found:
-        LOG.warning("lpunpack produced no recognized logical partition images in %s", destination)
-    return found
-
-
-def extract_ofp(path: Path, destination: Path) -> list[Path]:
-    # OFP files are encrypted in many firmware releases. Try standard container tools first.
+def _looks_like_archive(path: Path) -> bool:
     try:
-        _extract_7z(path, destination)
-    except NopsgsiError:
-        decrypted = _decrypt_oem(path, destination / "decrypted.img", "OFP")
-        if decrypted:
-            return _unpack_decrypted(decrypted, destination / "decrypted")
-        with path.open("rb") as source:
-            prefix = source.read(8)
-        if prefix[:4] in (b"PK\x03\x04", b"7z\xbc\xaf"):
-            raise
-        raise NopsgsiError("OFP is encrypted or uses an unsupported variant; provide vendor keys with an external decryptor")
-    return list(destination.rglob("*.img"))
+        with path.open("rb") as stream:
+            magic = stream.read(8)
+    except OSError:
+        return False
+    return magic.startswith((b"PK\x03\x04", b"ustar", b"CrAU")) or path.suffix.lower() in {
+        ".zip",
+        ".tar",
+        ".pac",
+        ".ofp",
+        ".ozip",
+        ".lz4",
+    }
 
 
-def extract_ozip(path: Path, destination: Path) -> list[Path]:
-    # Most OZIP files use a ZIP-compatible container; encrypted files need the vendor key.
+def _process_file(path: Path, result: ExtractionResult, processed: set[Path]) -> None:
     try:
-        extract_zip(path, destination)
-    except (zipfile.BadZipFile, NopsgsiError):
-        decrypted = _decrypt_oem(path, destination / "decrypted.img", "OZIP")
-        if decrypted:
-            return _unpack_decrypted(decrypted, destination / "decrypted")
-        raise NopsgsiError("OZIP is encrypted or unsupported; configure NOPSGSI_OZIP_AES_KEY and NOPSGSI_OZIP_AES_IV or provide a decrypted archive")
-    return list(destination.rglob("*.img"))
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    if resolved in processed or not path.is_file():
+        return
+    processed.add(resolved)
+    lower = path.name.lower()
+    if lower == "payload.bin" or _magic(path, 4) == b"CrAU":
+        _extract_payload(path, result.root / "partitions")
+        return
+    if lower.endswith(".new.dat.br"):
+        plain = path.with_suffix("")
+        _brotli_file(path, plain)
+        transfer = path.with_name(path.name[: -len(".new.dat.br")] + ".transfer.list")
+        if transfer.exists():
+            _extract_new_dat(plain, transfer, result.root / "partitions")
+        return
+    if lower.endswith(".new.dat"):
+        transfer = path.with_name(path.name[: -len(".new.dat")] + ".transfer.list")
+        if transfer.exists():
+            _extract_new_dat(path, transfer, result.root / "partitions")
+        return
+    if lower.endswith(".tar.md5"):
+        path = _strip_md5_tar(path, result.root / "scratch")
+        lower = path.name.lower()
+    if lower.endswith(".tar.lz4") or lower.endswith(".lz4") and lower.endswith(".tar.lz4"):
+        _require("lz4")
+        unpacked = result.root / "scratch" / path.name.removesuffix(".lz4")
+        unpacked.parent.mkdir(parents=True, exist_ok=True)
+        command = _run(["lz4", "-d", "-c", str(path)])
+        if command.returncode:
+            raise ExtractionError(f"lz4 could not unpack {path}")
+        unpacked.write_bytes(command.stdout)
+        _process_file(unpacked, result, processed)
+        return
+    if lower.endswith(".zip") or _magic(path, 4).startswith(b"PK"):
+        target = result.root / "archives" / path.stem
+        _safe_extract_zip(path, target)
+        return
+    if lower.endswith(".tar"):
+        target = result.root / "archives" / path.stem
+        _safe_extract_tar(path, target)
+        return
+    if lower.endswith(".pac"):
+        for item in _extract_pac(path, result.root / "pac"):
+            _process_file(item, result, processed)
+        return
+    if lower.endswith((".ofp", ".ozip")):
+        target = result.root / "archives" / path.stem
+        _extract_7z(path, target)
+        return
+    if lower.startswith("super") or lower in {"super.img", "super_a.img", "super_b.img"}:
+        image = _raw_image(path, result.root / "scratch")
+        _require("lpunpack")
+        target = result.root / "super" / path.stem
+        target.mkdir(parents=True, exist_ok=True)
+        command = _run(["lpunpack", str(image), str(target)])
+        if command.returncode:
+            raise ExtractionError(f"lpunpack could not unpack {path}")
+        return
+    if path.suffix.lower() in {".img", ".bin"} or _is_ext4(path) or _is_erofs(path) or _is_sparse(path):
+        if _is_ext4(path) or _is_erofs(path) or _is_sparse(path):
+            _extract_partition(path, result.root / "partitions", result.root / "scratch")
 
 
-def extract_input(path: Path, work_dir: Path) -> list[Path]:
-    """Recursively unpack an input into work_dir/extracted and return partition images."""
-    path = path.resolve()
-    if not path.exists():
-        raise NopsgsiError(f"Input does not exist: {path}")
-    extracted = work_dir / "extracted"
-    extracted.mkdir(parents=True, exist_ok=True)
-    if path.is_dir():
-        direct = [path / name for name in PARTITIONS if (path / name).is_dir()]
-        if direct:
-            return direct
-        if path.name in PARTITIONS and ((path / "build.prop").exists() or any(path.iterdir())):
-            return [path]
-        root = path
+def _collect_files(root: Path) -> list[Path]:
+    return [path for path in root.rglob("*") if path.is_file()]
+
+
+def extract_firmware(source: str | os.PathLike[str], work_dir: str | os.PathLike[str] = "work") -> ExtractionResult:
+    source_path = Path(source).expanduser().resolve()
+    if not source_path.exists():
+        raise ExtractionError(f"input does not exist: {source_path}")
+    if source_path.is_dir():
+        result = ExtractionResult(source_path, source=source_path)
     else:
-        kind = detect_format(path)
-        unpacked = extracted / path.stem
-        if kind == "zip":
-            extract_zip(path, unpacked)
-        elif kind == "tar":
-            extract_tar(path, unpacked)
-        elif kind == "payload":
-            return extract_payload(path, extracted)
-        elif kind == "pac":
+        root = Path(work_dir).expanduser() / "extracted"
+        root.mkdir(parents=True, exist_ok=True)
+        result = ExtractionResult(root, source=source_path)
+        result.root.joinpath("input").mkdir(parents=True, exist_ok=True)
+        copied = result.root / "input" / source_path.name
+        if copied.resolve() != source_path:
+            shutil.copy2(source_path, copied)
+    result.root.joinpath("partitions").mkdir(parents=True, exist_ok=True)
+    result.root.joinpath("scratch").mkdir(parents=True, exist_ok=True)
+    processed: set[Path] = set()
+    if source_path.is_file():
+        _process_file(source_path, result, processed)
+    rounds = 0
+    while rounds < 4:
+        rounds += 1
+        before = len(processed)
+        for path in _collect_files(result.root):
             try:
-                return parse_pac(path, extracted)
-            except NopsgsiError:
-                return _extract_7z(path, unpacked) or list(unpacked.rglob("*.img"))
-        elif kind == "ofp":
-            return extract_ofp(path, unpacked)
-        elif kind == "ozip":
-            return extract_ozip(path, unpacked)
-        elif kind in ("ext4", "erofs", "sparse"):
-            if path.name.startswith("super"):
-                return unpack_super(path, extracted / "super")
-            return [path]
-        elif kind == "compressed":
-            decoded = _decompress(path, extracted / path.stem)
-            return extract_input(decoded, work_dir)
-        else:
-            try:
-                _extract_7z(path, unpacked)
-            except NopsgsiError as exc:
-                raise NopsgsiError(f"Unknown firmware format: {path}") from exc
-        root = unpacked
-
-    # Expand nested archives before scanning for images and OTA payloads.
-    expanded = set()
-    for _ in range(4):
-        candidates = [item for item in root.rglob("*")
-                      if item.is_file() and item.resolve() not in expanded]
-        changed = False
-        for item in candidates:
-            kind = detect_format(item)
-            if kind not in ("zip", "tar") and item.suffix.lower() not in (".7z", ".rar"):
-                continue
-            expanded.add(item.resolve())
-            target = item.parent / (item.name + ".contents")
-            try:
-                if kind == "zip":
-                    extract_zip(item, target)
-                elif kind == "tar":
-                    extract_tar(item, target)
-                else:
-                    _extract_7z(item, target)
-                changed = True
-            except (NopsgsiError, OSError, zipfile.BadZipFile, tarfile.TarError) as exc:
-                LOG.warning("Could not expand nested archive %s: %s", item, exc)
-        if not changed:
-            break
-    roots = [root]
-    outputs: list[Path] = []
-    for base_root in roots:
-        for payload in base_root.rglob("payload.bin"):
-            outputs.extend(extract_payload(payload, extracted / "payload"))
-    for base_root in roots:
-        outputs.extend(extract_new_dat(base_root))
-    supers = [p for base_root in roots for p in base_root.rglob("super.img")]
-    supers.extend(p for base_root in roots for p in base_root.rglob("super_*.img"))
-    if supers:
-        outputs.extend(unpack_super(supers[0], extracted / "super"))
-    else:
-        if list(root.rglob("super.img_sparsechunk.*")):
-            try:
-                chunk_parent = next(root.rglob("super.img_sparsechunk.*")).parent
-                outputs.extend(unpack_super(chunk_parent, extracted / "super"))
-            except NopsgsiError:
+                if path.resolve() == source_path:
+                    continue
+            except OSError:
                 pass
-    for image in (p for base_root in roots for p in base_root.rglob("*.img")):
-        if image.name.startswith("super") or image in outputs:
-            continue
-        if image.stem in PARTITIONS or detect_format(image) in ("ext4", "erofs", "sparse"):
-            outputs.append(image)
-    for compressed in list(p for base_root in roots for p in base_root.rglob("*.lz4")):
-        decoded = _decompress(compressed, extracted / compressed.stem)
-        if detect_format(decoded) in ("ext4", "erofs", "sparse"):
-            outputs.append(decoded)
-    return list(dict.fromkeys(outputs))
+            if _looks_like_archive(path) or path.name.lower().endswith((".img", ".bin", ".new.dat", ".new.dat.br", ".pac")):
+                _process_file(path, result, processed)
+        if len(processed) == before:
+            break
+    partitions_dir = result.root / "partitions"
+    result.partitions = {path.name: path for path in partitions_dir.iterdir() if path.is_dir()}
+    return result
 
 
-def materialize_partitions(images: list[Path], work_dir: Path) -> dict[str, Path]:
-    partitions: dict[str, Path] = {}
-    root = work_dir / "partitions"
-    root.mkdir(parents=True, exist_ok=True)
-    for image in images:
-        name = image.name if image.is_dir() else image.stem.removesuffix(".raw")
-        if name not in PARTITIONS:
-            continue
-        destination = root / name
-        if destination.exists():
-            shutil.rmtree(destination)
-        if image.is_dir():
-            from .common import copy_tree
-            copy_tree(image, destination)
-        else:
-            extract_partition_image(image, destination)
-        partitions[name] = destination
-        LOG.info("Extracted %s from %s", name, image)
-    return partitions
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Extract Android firmware and partition images")
+    parser.add_argument("input")
+    parser.add_argument("--work-dir", default="work")
+    args = parser.parse_args(argv)
+    try:
+        result = extract_firmware(args.input, args.work_dir)
+    except ExtractionError as exc:
+        parser.error(str(exc))
+    for name, path in sorted(result.partitions.items()):
+        print(f"{name}\t{path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
