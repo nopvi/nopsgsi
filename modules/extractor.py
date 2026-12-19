@@ -17,6 +17,8 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from tools.bin_helper import get_tool
+
 
 class ExtractionError(RuntimeError):
     pass
@@ -37,7 +39,7 @@ def _run(command: list[str], *, input_data: bytes | None = None) -> subprocess.C
 
 
 def _require(tool: str) -> str:
-    path = shutil.which(tool)
+    path = get_tool(tool)
     if not path:
         raise ExtractionError(f"required command is missing: {tool}")
     return path
@@ -164,8 +166,9 @@ def _raw_image(path: Path, work_dir: Path) -> Path:
     if not _is_sparse(path):
         return path
     destination = work_dir / f"{path.stem}.raw.img"
-    if shutil.which("simg2img"):
-        result = _run(["simg2img", str(path), str(destination)])
+    simg2img = get_tool("simg2img")
+    if simg2img:
+        result = _run([simg2img, str(path), str(destination)])
         if result.returncode == 0 and destination.exists():
             return destination
     _unsparse_native(path, destination)
@@ -182,7 +185,8 @@ def _partition_name(path: Path) -> str:
 
 def _extract_ext4(path: Path, destination: Path) -> None:
     destination.mkdir(parents=True, exist_ok=True)
-    result = _run(["debugfs", "-R", f"rdump / {destination}", str(path)])
+    debugfs = _require("debugfs")
+    result = _run([debugfs, "-R", f"rdump / {destination}", str(path)])
     if result.returncode:
         raise ExtractionError(
             f"debugfs could not extract {path}: {result.stderr.decode('utf-8', 'replace').strip()}"
@@ -190,9 +194,9 @@ def _extract_ext4(path: Path, destination: Path) -> None:
 
 
 def _extract_erofs(path: Path, destination: Path) -> None:
-    _require("fsck.erofs")
+    fsck_erofs = _require("fsck.erofs")
     destination.mkdir(parents=True, exist_ok=True)
-    result = _run(["fsck.erofs", f"--extract={destination}", str(path)])
+    result = _run([fsck_erofs, f"--extract={destination}", str(path)])
     if result.returncode:
         raise ExtractionError(
             f"fsck.erofs could not extract {path}: {result.stderr.decode('utf-8', 'replace').strip()}"
@@ -272,6 +276,14 @@ def _parse_pac_entries(data: bytes) -> list[tuple[str, int, int]]:
 
 
 def _extract_pac(path: Path, destination: Path) -> list[Path]:
+    pacextractor = get_tool("pacextractor")
+    if pacextractor:
+        destination.mkdir(parents=True, exist_ok=True)
+        before = set(destination.glob("*"))
+        result = _run([pacextractor, str(path), str(destination)])
+        outputs = [item for item in destination.glob("*") if item not in before and item.is_file()]
+        if result.returncode == 0 and outputs:
+            return outputs
     data = path.read_bytes()
     entries = _parse_pac_entries(data)
     output: list[Path] = []
@@ -360,8 +372,8 @@ def _decompress_operation(data: bytes, operation_type: int) -> bytes:
         return lzma.decompress(data)
     if operation_type in {9, 10}:
         tool = "zstd" if operation_type == 9 else "brotli"
-        _require(tool)
-        command = [tool, "-d", "-c"] if tool == "zstd" else [tool, "-d", "-c"]
+        tool_path = _require(tool)
+        command = [tool_path, "-d", "-c"]
         result = _run(command, input_data=data)
         if result.returncode:
             raise ExtractionError(f"{tool} could not decompress a payload operation")
@@ -382,6 +394,14 @@ def _write_extents(stream, extents: list[tuple[int, int]], data: bytes, block_si
 
 
 def _extract_payload(path: Path, partitions_dir: Path) -> list[Path]:
+    payload_dumper = get_tool("payload-dumper-go")
+    if payload_dumper:
+        partitions_dir.mkdir(parents=True, exist_ok=True)
+        before = set(partitions_dir.glob("*.img"))
+        result = _run([payload_dumper, "-o", str(partitions_dir), str(path)])
+        outputs = [item for item in partitions_dir.glob("*.img") if item not in before and item.is_file()]
+        if result.returncode == 0 and outputs:
+            return outputs
     with path.open("rb") as stream:
         header = stream.read(24)
         if len(header) != 24 or header[:4] != b"CrAU":
@@ -450,8 +470,9 @@ def _ranges(value: str) -> list[tuple[int, int]]:
 
 
 def _brotli_file(source: Path, destination: Path) -> None:
-    if shutil.which("brotli"):
-        result = _run(["brotli", "-d", "-c", str(source)])
+    brotli = get_tool("brotli")
+    if brotli:
+        result = _run([brotli, "-d", "-c", str(source)])
         if result.returncode == 0:
             destination.write_bytes(result.stdout)
             return
@@ -551,10 +572,10 @@ def _process_file(path: Path, result: ExtractionResult, processed: set[Path]) ->
         path = _strip_md5_tar(path, result.root / "scratch")
         lower = path.name.lower()
     if lower.endswith(".tar.lz4") or lower.endswith(".lz4") and lower.endswith(".tar.lz4"):
-        _require("lz4")
+        lz4 = _require("lz4")
         unpacked = result.root / "scratch" / path.name.removesuffix(".lz4")
         unpacked.parent.mkdir(parents=True, exist_ok=True)
-        command = _run(["lz4", "-d", "-c", str(path)])
+        command = _run([lz4, "-d", "-c", str(path)])
         if command.returncode:
             raise ExtractionError(f"lz4 could not unpack {path}")
         unpacked.write_bytes(command.stdout)
@@ -578,10 +599,10 @@ def _process_file(path: Path, result: ExtractionResult, processed: set[Path]) ->
         return
     if lower.startswith("super") or lower in {"super.img", "super_a.img", "super_b.img"}:
         image = _raw_image(path, result.root / "scratch")
-        _require("lpunpack")
+        lpunpack = _require("lpunpack")
         target = result.root / "super" / path.stem
         target.mkdir(parents=True, exist_ok=True)
-        command = _run(["lpunpack", str(image), str(target)])
+        command = _run([lpunpack, str(image), str(target)])
         if command.returncode:
             raise ExtractionError(f"lpunpack could not unpack {path}")
         return
