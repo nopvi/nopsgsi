@@ -1,108 +1,125 @@
-#!/usr/bin/env python3
+"""Find local VNDK APEX packages and sync the repository manifest."""
+
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import os
 import shutil
+import subprocess
 import sys
-import tempfile
-import urllib.request
 import zipfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-APEX_DIR = ROOT / "apex" / "vndk"
-MANIFEST = APEX_DIR / "manifest.json"
+
+LIMIT = 95 * 1024 * 1024
 
 
-def digest(path: Path) -> tuple[str, int]:
-    sha = hashlib.sha256()
-    size = 0
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            sha.update(block)
-            size += len(block)
-    return sha.hexdigest(), size
+def _roots() -> list[Path]:
+    result = [Path.cwd(), Path.home(), Path("/tmp"), Path("/content")]
+    seen: set[Path] = set()
+    output = []
+    for root in result:
+        if not root.exists():
+            continue
+        resolved = root.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            output.append(resolved)
+    return output
 
 
-def is_apex(path: Path) -> bool:
+def _find(roots: list[Path]) -> list[Path]:
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for root in roots:
+        for directory, directories, files in os.walk(root, followlinks=False):
+            directories[:] = [item for item in directories if item not in {".git", "node_modules", "proc", "sys"}]
+            for filename in files:
+                if not filename.startswith("com.android.vndk") or not filename.endswith(".apex"):
+                    continue
+                path = Path(directory) / filename
+                try:
+                    resolved = path.resolve()
+                    if resolved in seen or not path.is_file() or path.stat().st_size == 0:
+                        continue
+                    seen.add(resolved)
+                    found.append(path)
+                except OSError:
+                    continue
+    return found
+
+
+def _valid(path: Path) -> bool:
     try:
-        with zipfile.ZipFile(path) as archive:
-            files = set(archive.namelist())
-            return ("apex_manifest.pb" in files and "apex_payload.img" in files and
-                    archive.getinfo("apex_manifest.pb").file_size > 0 and
-                    archive.getinfo("apex_payload.img").file_size > 0 and
-                    archive.testzip() is None)
+        return zipfile.is_zipfile(path)
     except (OSError, zipfile.BadZipFile):
         return False
 
 
-def download(url: str, destination: Path) -> None:
-    request = urllib.request.Request(url, headers={"User-Agent": "nopsgsi/1.0"})
-    with urllib.request.urlopen(request, timeout=90) as response, destination.open("wb") as output:
-        shutil.copyfileobj(response, output)
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
-def populate(source_dir: Path | None, fetch: bool, require_all: bool,
-             url_template: str | None = None) -> int:
-    APEX_DIR.mkdir(parents=True, exist_ok=True)
-    manifest = json.loads(MANIFEST.read_text())
-    missing = []
-    for entry in manifest["apexes"]:
-        version = int(entry["version"])
-        filename = f"com.android.vndk.v{version}.apex"
-        target = APEX_DIR / filename
-        if not target.is_file() and source_dir:
-            candidate = source_dir / filename
-            if candidate.is_file():
-                shutil.copy2(candidate, target)
-        url = entry.get("url") or (url_template.format(version=version) if url_template else None)
-        if not target.is_file() and fetch and url:
-            with tempfile.NamedTemporaryFile(prefix="nopsgsi-apex-", dir=APEX_DIR,
-                                             delete=False) as temporary:
-                temporary_path = Path(temporary.name)
-            try:
-                download(url, temporary_path)
-                if not is_apex(temporary_path):
-                    raise ValueError(f"Downloaded file is not a valid APEX: v{version}")
-                temporary_path.replace(target)
-            finally:
-                temporary_path.unlink(missing_ok=True)
-        if target.is_file() and not is_apex(target):
-            raise ValueError(f"Invalid VNDK APEX: {target}")
-        if target.is_file():
-            checksum, size = digest(target)
-            entry.update({"filename": filename, "sha256": checksum, "size_bytes": size,
-                          "size_mb": round(size / (1024 * 1024), 3), "available": True})
-            print(f"{filename}: {size / (1024 * 1024):.3f} MB SHA256 {checksum}")
-        else:
-            entry.update({"filename": filename, "sha256": None, "size_bytes": None,
-                          "size_mb": None, "available": False})
-            missing.append(filename)
-            print(f"{filename}: missing")
-    MANIFEST.write_text(json.dumps(manifest, indent=2) + "\n")
-    if missing and require_all:
-        print("Missing: " + ", ".join(missing), file=sys.stderr)
-        return 1
+def _copy_unique(files: list[Path], destination: Path) -> list[dict[str, object]]:
+    destination.mkdir(parents=True, exist_ok=True)
+    records: list[dict[str, object]] = []
+    hashes: set[str] = set()
+    names: set[str] = set()
+    for source in files:
+        if not _valid(source):
+            continue
+        digest = _sha256(source)
+        if digest in hashes:
+            continue
+        hashes.add(digest)
+        name = source.name
+        if name in names or (destination / name).exists() and _sha256(destination / name) != digest:
+            name = f"{source.stem}-{digest[:8]}{source.suffix}"
+        names.add(name)
+        target = destination / name
+        if not target.exists():
+            shutil.copy2(source, target)
+        records.append({"filename": name, "size": target.stat().st_size, "sha256": digest})
+        print(f"{source}\t{target.stat().st_size}\t{digest}")
+    return records
+
+
+def _sync_manifest(path: Path, records: list[dict[str, object]]) -> None:
+    records.sort(key=lambda item: str(item["filename"]))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"format": 1, "files": records}, indent=2) + "\n")
+
+
+def _configure_lfs(destination: Path, records: list[dict[str, object]]) -> None:
+    if not any(int(item["size"]) > LIMIT for item in records):
+        return
+    if not shutil.which("git"):
+        print("git is required to configure Git LFS", file=sys.stderr)
+        return
+    subprocess.run(["git", "lfs", "install"], check=False)
+    subprocess.run(["git", "lfs", "track", str(destination / "*.apex")], check=False)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Find local VNDK APEX packages")
+    parser.add_argument("--destination", default="apex/vndk")
+    parser.add_argument("--manifest", default="apex/vndk/manifest.json")
+    parser.add_argument("--configure-lfs", action="store_true")
+    args = parser.parse_args(argv)
+    destination = Path(args.destination).expanduser().resolve()
+    files = _find(_roots())
+    records = _copy_unique(files, destination)
+    _sync_manifest(Path(args.manifest).expanduser().resolve(), records)
+    if args.configure_lfs:
+        _configure_lfs(destination, records)
+    print(f"valid APEX files: {len(records)}")
     return 0
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Populate and hash local VNDK APEX payloads.")
-    parser.add_argument("--source-dir", type=Path,
-                        help="copy official APEX files from this directory")
-    parser.add_argument("--fetch", action="store_true",
-                        help="download entries with an explicit HTTPS URL in the manifest")
-    parser.add_argument("--url-template", help="download URL containing {version}, when --fetch is set")
-    parser.add_argument("--require-all", action="store_true",
-                        help="return an error if any v29-v37 file is unavailable")
-    args = parser.parse_args()
-    try:
-        return populate(args.source_dir, args.fetch, args.require_all, args.url_template)
-    except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
-        print(f"fetch_vndk_apex: {exc}", file=sys.stderr)
-        return 2
 
 
 if __name__ == "__main__":
