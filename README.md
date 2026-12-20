@@ -56,3 +56,7 @@ python3 scripts/fetch_vndk_apex.py --configure-lfs
 ## Firmware link test
 
 [Motorola LAMY RETUS Android 16 firmware](https://mirrors.lolinet.com/firmware/lenomola/2026/lamy/official/RETUS/XT2619-1_LAMY_RETUS_16_W2WDS36.68-32-4-1-7_subsidy-DEFAULT_regulatory-DEFAULT_cid50_CFC.xml.zip)
+
+## License
+
+No repository-level license file is present. Check included component terms before redistribution.
